@@ -448,6 +448,19 @@ is broken.
 - Sync Lab Steps 5–7 support stage-level subset execution with candidate selection + optional per-stage `limit`; empty selections still run as no-op completions so sessions can finish through Step 7.
 - Stage 6 download now retries alternate image URLs on 404 (raw page-render URL and `image-b2 ... /original` UUID endpoint) because some CivitAI image pages remain visible while a direct CDN filename URL returns `File with such name does not exist`.
 
+### Lab tabs need fetch timeouts across server respawns (fixed 2026-09-26)
+- A tab open across uvicorn reload/respawn can hold a fetch to the DEAD
+  worker that never resolves — browsers do not promptly time out stalled
+  connections. Any UI state gate set before the fetch (state.loading) then
+  never clears and all later actions silently queue behind it. Symptom:
+  "mode switch does nothing / a search seems stuck in the background".
+- Fix pattern (search-lab 51de6b8): `fetchWithTimeout` (AbortController,
+  30s) on EVERY API call + stale-state watchdog (loading >60s → force
+  clear) + abort paths that render a Retry button. Apply the same to any
+  new lab page.
+- URL-restore auto-search makes old tabs fire this fatal fetch the moment
+  they reconnect after a respawn — expected behavior, now harmless.
+
 ### Tag-filter gallery queries must use normalized indexes (fixed 2026-09-25)
 - `filter_image_ids_by_tag_names` used `func.lower(external_name)` etc. —
   unindexable, full-scanning authority_terms per tag. Idle ~0.3s/tag;

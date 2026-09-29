@@ -356,7 +356,7 @@
     setStatus(`Reloading image #${civitaiId}…`, 'is-loading');
 
     try {
-      const res = await fetch(API_SINGLE_IMAGE(civitaiId));
+      const res = await fetchWithTimeout(API_SINGLE_IMAGE(civitaiId));
 
       if (res.status === 404) {
         setStatus(`Image #${civitaiId} no longer exists on CivitAI.`, 'is-error');
@@ -605,7 +605,7 @@
    */
   async function checkBlockedUsername(name) {
     try {
-      const res = await fetch(`${API_CHECK_BLOCKED}?username=${encodeURIComponent(name)}`);
+      const res = await fetchWithTimeout(`${API_CHECK_BLOCKED}?username=${encodeURIComponent(name)}`);
       if (!res.ok) return;
       const data = await res.json();
       if (data.is_blocked) {
@@ -630,7 +630,7 @@
     try {
       for (let i = 0; i < ids.length; i += BATCH_SIZE) {
         const batch = ids.slice(i, i + BATCH_SIZE);
-        const res = await fetch(`${API_LIBRARY_STATUS}?civitai_image_ids=${batch.join(',')}`);
+        const res = await fetchWithTimeout(`${API_LIBRARY_STATUS}?civitai_image_ids=${batch.join(',')}`);
         if (!res.ok) continue;
         const data = await res.json();
         Object.assign(allImported, data.imported || {});
@@ -674,7 +674,7 @@
     try {
       for (let i = 0; i < ids.length; i += BATCH_SIZE) {
         const batch = ids.slice(i, i + BATCH_SIZE);
-        const res = await fetch(`${API_RATINGS}?civitai_image_ids=${batch.join(',')}`);
+        const res = await fetchWithTimeout(`${API_RATINGS}?civitai_image_ids=${batch.join(',')}`);
         if (!res.ok) continue;
         const data = await res.json();
         Object.assign(merged, data.ratings || {});
@@ -873,7 +873,7 @@
       }
 
       try {
-        const res = await fetch(API_BATCH_IMPORT, {
+        const res = await fetchWithTimeout(API_BATCH_IMPORT, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(body),
@@ -901,7 +901,7 @@
   /* ── Import feature: fetch user collections for the picker ── */
   async function fetchCollections(selectEl) {
     try {
-      const res = await fetch(API_COLLECTIONS);
+      const res = await fetchWithTimeout(API_COLLECTIONS);
       if (!res.ok) return;
       const collections = await res.json();
       if (!Array.isArray(collections)) return;
@@ -958,7 +958,7 @@
         return;
       }
       try {
-        const res = await fetch(`/api/tasks/${taskId}`);
+        const res = await fetchWithTimeout(`/api/tasks/${taskId}`);
         if (!res.ok) { clearInterval(interval); return; }
         const task = await res.json();
         if (task.status === 'completed' || task.status === 'failed' || task.status === 'cancelled') {
@@ -1008,7 +1008,7 @@
   /* ── Auth check ── */
   async function checkAuthStatus() {
     try {
-      const res = await fetch(API_AUTH_STATUS);
+      const res = await fetchWithTimeout(API_AUTH_STATUS);
       if (!res.ok) {
         setStatus('⚠️ Cannot reach auth-status endpoint — search may be limited.', 'is-error');
         return;
@@ -1367,7 +1367,7 @@
     btn.disabled = true;
     setStatus('Starting NSFW metadata backfill…', 'is-loading');
     try {
-      const res = await fetch('/api/civitai/backfill/nsfw-levels', {
+      const res = await fetchWithTimeout('/api/civitai/backfill/nsfw-levels', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({}),
@@ -1391,7 +1391,7 @@
           return;
         }
         try {
-          const poll = await fetch(`/api/tasks/${taskId}`);
+          const poll = await fetchWithTimeout(`/api/tasks/${taskId}`);
           if (!poll.ok) { clearInterval(interval); return; }
           const t = await poll.json();
           if (t.status === 'completed' || t.status === 'failed' || t.status === 'cancelled') {
@@ -1430,7 +1430,7 @@
     const btn = document.getElementById('nsfw-backfill-btn');
     if (!btn) return;
     try {
-      const res = await fetch('/api/images?missing_data=civitai_nsfw_level&limit=1');
+      const res = await fetchWithTimeout('/api/images?missing_data=civitai_nsfw_level&limit=1');
       if (!res.ok) return;
       const data = await res.json();
       const list = Array.isArray(data)
@@ -1751,7 +1751,7 @@
     checkAutoLoadIfAllHidden();
 
     try {
-      const res = await fetch(API_RATE_IMAGE, {
+      const res = await fetchWithTimeout(API_RATE_IMAGE, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
@@ -2078,7 +2078,7 @@
       result_count: resultCount,
     };
     try {
-      const res = await fetch(API_SEARCH_RECORD, {
+      const res = await fetchWithTimeout(API_SEARCH_RECORD, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
@@ -2099,7 +2099,7 @@
   /** Fetch the artist summary from the backend and render it. */
   async function fetchArtistSummary() {
     try {
-      const res = await fetch(API_ARTIST_SUMMARY);
+      const res = await fetchWithTimeout(API_ARTIST_SUMMARY);
       if (!res.ok) return;
       const data = await res.json();
       // Backend returns a flat list of artist objects.
@@ -2192,7 +2192,7 @@
   /** Toggle the blocked state of an artist. */
   async function toggleArtistBlock(artistName, artistId, shouldBlock) {
     try {
-      const res = await fetch(API_ARTIST_BLOCK, {
+      const res = await fetchWithTimeout(API_ARTIST_BLOCK, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -2402,7 +2402,7 @@
       const q = els.search_query?.value.trim() || '';
       if (q) params.set('q', q);
 
-      const res = await fetch(`${API_RATED_ARTISTS}?${params}`);
+      const res = await fetchWithTimeout(`${API_RATED_ARTISTS}?${params}`);
       if (!res.ok) return;
       const data = await res.json();
       state.reviewArtistFacets = Array.isArray(data) ? data : [];
@@ -2625,7 +2625,7 @@
   async function _pollUnratedTotal() {
     if (state.unratedLoadedTotal == null) return; // view not loaded yet
     try {
-      const res = await fetch(`${API_RATED}?rating=unrated&limit=1`);
+      const res = await fetchWithTimeout(`${API_RATED}?rating=unrated&limit=1`);
       if (!res.ok) return;
       const data = await res.json();
       const current = data.total ?? 0;
@@ -2674,6 +2674,20 @@
     if (el) el.style.display = 'none';
   }
 
+  /* ── Timeout-guarded fetch ────────────────────────────────────────────
+   * A tab left open across server reloads/respawns can hold connections to
+   * a dead worker that NEVER resolve — browsers don't time out stalled
+   * connections promptly. Without a client timeout, state.loading stays
+   * true forever and every later search silently queues behind it (the UI
+   * "freezes": mode switches and Search clicks do nothing). All search-lab
+   * API calls go through this helper with a 30s abort. */
+  function fetchWithTimeout(url, options = {}, timeoutMs = 30000) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    return fetch(url, { ...options, signal: controller.signal })
+      .finally(() => clearTimeout(timer));
+  }
+
   /* ── Review mode search ── */
   async function executeReviewSearch(append = false) {
     state.loading = true;
@@ -2699,7 +2713,7 @@
         params.set('artists', [...state.reviewSelectedArtists].join(','));
       }
 
-      const res = await fetch(`${API_RATED}?${params}`);
+      const res = await fetchWithTimeout(`${API_RATED}?${params}`);
       if (!res.ok) {
         const errData = await res.json().catch(() => null);
         throw new Error(errData?.detail || `HTTP ${res.status}`);
@@ -2765,6 +2779,7 @@
       });
     } finally {
       state.loading = false;
+      state._loadingSince = null;
       _drainPendingFreshSearch();
     }
   }
@@ -2805,7 +2820,7 @@
         cursor: state.galleryCursor,
       };
 
-      const res = await fetch(API_GALLERY, {
+      const res = await fetchWithTimeout(API_GALLERY, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
@@ -2886,6 +2901,7 @@
       });
     } finally {
       state.loading = false;
+      state._loadingSince = null;
       _drainPendingFreshSearch();
     }
   }
@@ -2903,6 +2919,16 @@
 
   /* ── Search ── */
   async function executeSearch(append = false) {
+    // Stale-load watchdog: if a previous load wedged >60s ago (e.g. a fetch
+    // to a dead pre-respawn worker that somehow never aborted), clear the
+    // flag so THIS search can run instead of queueing forever.
+    if (state.loading) {
+      if (state._loadingSince && Date.now() - state._loadingSince > 60000) {
+        state.loading = false;
+        _pendingFreshSearch = false;
+      }
+    }
+    if (!state.loading && !append) state._loadingSince = Date.now();
     if (state.loading) {
       // A fresh search requested while a load is still in flight would be
       // silently dropped — leaving rendered tiles from the previous results
@@ -2963,7 +2989,7 @@
     };
 
     try {
-      const res = await fetch(API_SEARCH, {
+      const res = await fetchWithTimeout(API_SEARCH, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
@@ -3081,6 +3107,7 @@
       });
     } finally {
       state.loading = false;
+      state._loadingSince = null;
       _drainPendingFreshSearch();
     }
   }

@@ -8,13 +8,17 @@ Includes:
 
 from __future__ import annotations
 
+from database import get_db
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import FileResponse
 from sqlalchemy import text
 from sqlalchemy.orm import Session
+from utils.perf_metrics import (
+    get_slow_op_stats,
+    startup_timer,
+)
 
 import atelierai.config as _app_config
-from database import get_db
 
 router = APIRouter(tags=["health"])
 
@@ -130,3 +134,26 @@ def read_healthz(db: Session = Depends(get_db)):
         "database": "ok",
         "app": "atelierai",
     }
+
+
+# ---------------------------------------------------------------------------
+# Startup + runtime performance metrics
+# ---------------------------------------------------------------------------
+
+
+@router.get("/api/utilities/startup-metrics", response_model=dict)
+def get_startup_metrics():
+    """Startup step timings, gallery/taxonomy counts, and slow-op stats.
+
+    Read-only; safe to poll.  ``gallery_stats`` reflect the snapshot taken
+    at the end of startup (not live counts).
+    """
+    snapshot = startup_timer.snapshot()
+    snapshot["runtime_slow_ops"] = get_slow_op_stats()
+    return snapshot
+
+
+@router.get("/api/utilities/perf-ops", response_model=dict)
+def get_perf_ops():
+    """Aggregated runtime slow-op stats (count + cumulative seconds per op)."""
+    return {"ops": get_slow_op_stats()}

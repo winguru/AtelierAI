@@ -23,8 +23,6 @@ from datetime import datetime
 from pathlib import Path
 
 import sqlalchemy as sa
-from sqlalchemy import text
-
 from database import Base, SessionLocal, engine
 from models import (
     AuthorityTerm,
@@ -37,6 +35,7 @@ from models import (
     ObservationSource,
     TagAuthority,
 )
+from sqlalchemy import text
 
 # Resolve IMAGE_LIBRARY_PATH at import time so backfill helpers can use it.
 import atelierai.config as _cfg
@@ -484,24 +483,58 @@ def _ensure_image_variant_columns() -> None:
 
         # Default variant_group_key to file_hash so that visually identical
         # assets (same SHA256, different CivitAI IDs) are grouped as variants.
+        # Guard with EXISTS probes so schema-current databases skip the
+        # UPDATEs — an unconditional rescan of the wide images table costs
+        # seconds on large libraries and holds a write lock through every
+        # --reload restart (in-flight requests queue behind it).
+        #
+        # The misfill probe compares two columns (variant_group_key =
+        # file_path), which no ordinary index can serve.  The covering index
+        # below holds both columns, so the *bare* probe (no file_hash guard —
+        # extra table columns in the WHERE defeat covering and force a full
+        # scan) is answered from the index alone (~0.004s instead of ~3s on
+        # a 46k-row library).  The guarded UPDATE only runs when misfilled
+        # rows actually exist.  One-time index build on the first startup
+        # after this migration; ~0s on subsequent boots.
         connection.execute(
             text(
-                "UPDATE images "
-                "SET variant_group_key = file_hash "
-                "WHERE (variant_group_key IS NULL OR variant_group_key = '') "
-                "AND file_hash IS NOT NULL AND file_hash != ''"
+                "CREATE INDEX IF NOT EXISTS ix_images_variant_key_path "
+                "ON images (variant_group_key, file_path)"
             )
         )
+        stale_exists = connection.execute(
+            text(
+                "SELECT EXISTS(SELECT 1 FROM images "
+                "WHERE (variant_group_key IS NULL OR variant_group_key = '') "
+                "AND file_hash IS NOT NULL AND file_hash != '' LIMIT 1)"
+            )
+        ).scalar()
+        if stale_exists:
+            connection.execute(
+                text(
+                    "UPDATE images "
+                    "SET variant_group_key = file_hash "
+                    "WHERE (variant_group_key IS NULL OR variant_group_key = '') "
+                    "AND file_hash IS NOT NULL AND file_hash != ''"
+                )
+            )
         # Fix any rows that were incorrectly backfilled with file_path —
         # restore file_hash grouping so duplicate assets share a group.
-        connection.execute(
+        misfilled_exists = connection.execute(
             text(
-                "UPDATE images "
-                "SET variant_group_key = file_hash "
-                "WHERE variant_group_key = file_path "
-                "AND file_hash IS NOT NULL AND file_hash != ''"
+                "SELECT EXISTS(SELECT 1 FROM images "
+                "WHERE variant_group_key = file_path LIMIT 1)"
             )
-        )
+        ).scalar()
+        if misfilled_exists:
+            connection.execute(
+                text(
+                    "UPDATE images "
+                    "SET variant_group_key = file_hash "
+                    "WHERE variant_group_key = file_path "
+                    "AND file_hash IS NOT NULL AND file_hash != ''"
+                )
+            )
 
 
 def _ensure_promoted_metadata_columns() -> None:

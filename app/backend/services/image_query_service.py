@@ -4,11 +4,13 @@
 from __future__ import annotations
 
 import re
+import time
 from typing import Any, Optional
 
 from sqlalchemy import false as sa_false, func, or_, select, text
 
 from services import a1111_parser_service as _a1111_svc
+from utils.perf_metrics import perf_print
 
 from models import (
     Artist,
@@ -957,8 +959,7 @@ class ImageQueryService:
         like_term = f"%{normalized_search}%"
         matched: set[int] = set()
 
-        import time as _time
-        _t0 = _time.perf_counter()
+        t0 = time.perf_counter()
 
         # ---- Phase 1: small lookup tables → FK → image IDs ----
 
@@ -994,8 +995,12 @@ class ImageQueryService:
                 matched.add(row[0])
 
         # ---- Phase 2: fast column scans on images table ----
-        _t1 = _time.perf_counter()
-        print(f"[PERF] search phase1 (lookup tables): {_t1-_t0:.3f}s  ids={len(matched)}")
+        _t1 = time.perf_counter()
+        perf_print(
+            "search.phase1_lookup_tables",
+            _t1 - t0,
+            detail=f"ids={len(matched)}",
+        )
         column_conditions = [
             func.lower(ImageModel.file_name).like(like_term),
             func.lower(ImageModel.source_url).like(like_term),
@@ -1021,8 +1026,12 @@ class ImageQueryService:
         ):
             matched.add(row[0])
 
-        _t2 = _time.perf_counter()
-        print(f"[PERF] search phase2 (columns): {_t2-_t1:.3f}s  ids={len(matched)}")
+        _t2 = time.perf_counter()
+        perf_print(
+            "search.phase2_columns",
+            _t2 - _t1,
+            detail=f"ids={len(matched)}",
+        )
 
         # ---- User negative overrides ----
         # Images matching ONLY via tag/concept branches but carrying a user

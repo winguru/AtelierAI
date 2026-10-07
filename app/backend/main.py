@@ -1,5 +1,6 @@
 # ── Memory ───────────────────────────────────────────────────────────────────
 # 📄 docs: app/docs/memories/backend-startup.md
+# 📄 docs: app/docs/memories/performance-metrics.md
 # 📄 docs: app/docs/memories/image-api.md
 # 📄 docs: app/docs/memories/taxonomy-import.md
 # 📄 docs: app/docs/memories/parity-workbench.md
@@ -16,49 +17,58 @@ import binascii
 import glob
 import hashlib
 import io
+import json
 import logging
 import os
-import json
 import re
 import shutil
 import tempfile
-import time
 import threading
+import time
 import urllib.parse as _urlparse
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from pathlib import Path
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
-from fastapi import (
-    FastAPI,
-    Depends,
-    HTTPException,
-    File,
-    UploadFile,
-    Form,
-    Query,
-    Response,
-    Request,
-    status,
-    Body,
+from pathlib import Path
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Generator,
+    List,
+    Literal,
+    Optional,
+    cast,
 )
-from typing import Any, Callable, Generator, List, Optional, Literal, TYPE_CHECKING, cast
-from contextlib import asynccontextmanager
 from urllib.parse import quote, urlencode, urlparse
 from uuid import uuid4
 
 import requests
-from PIL import Image
-from sqlalchemy import text, func, or_, event
 import sqlalchemy as sa
+import uvicorn
+from fastapi import (
+    Body,
+    Depends,
+    FastAPI,
+    File,
+    Form,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    UploadFile,
+    status,
+)
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from PIL import Image
+from sqlalchemy import event, func, or_, text
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session, joinedload
-from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
-from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.middleware.cors import CORSMiddleware
-import uvicorn
 
 import atelierai.config as app_config
 
@@ -66,37 +76,18 @@ if TYPE_CHECKING:
     from services.query_model import SuggestRequest
 
 # Use absolute imports for consistency with our project structure
+from civitai_enrichment import (
+    CIVITAI_ANY_AGE,
+    extract_civitai_image_id,
+    fetch_civitai_image_data,
+    is_civitai_image_url,
+)
 from database import (
-    SessionLocal,
     Base,
+    SessionLocal,
     engine,
     get_db,
 )
-from models import (
-    ImageModel,
-    CollectionModel,
-    CollectionCivitaiMapping,
-    ImageCollectionMembership,
-    ImageVariantGroupMembership,
-    VariantGroup,
-    ImageTag,
-    Concept,
-    ConceptAlias,
-    AuthorityTerm,
-    ImageConceptObservation,
-    ObservationCertainty,
-    ObservationSource,
-    TagAuthority,
-    DatasetImage,
-    AnalysisData,
-    License,
-    Artist,
-    GenerationTemplate,
-    GenerationMatchAttempt,
-    SchemaVersion,
-    SyncSession,
-)  # Import the specific classes we need
-
 from image_collection import ImageCollection
 from image_data import ImageData
 from image_processor import (
@@ -111,24 +102,191 @@ from image_processor import (
     is_ffmpeg_available,
     sanitize_display_filename,
 )
-from civitai_enrichment import (
-    is_civitai_image_url,
-    extract_civitai_image_id,
-    fetch_civitai_image_data,
-    CIVITAI_ANY_AGE,
+from models import (
+    AnalysisData,
+    Artist,
+    AuthorityTerm,
+    CollectionCivitaiMapping,
+    CollectionModel,
+    Concept,
+    ConceptAlias,
+    DatasetImage,
+    GenerationMatchAttempt,
+    GenerationTemplate,
+    ImageCollectionMembership,
+    ImageConceptObservation,
+    ImageModel,
+    ImageTag,
+    ImageVariantGroupMembership,
+    License,
+    ObservationCertainty,
+    ObservationSource,
+    SchemaVersion,
+    SyncSession,
+    TagAuthority,
+    VariantGroup,
+)  # Import the specific classes we need
+
+# populate_initial_data moved to services/db_migrations.py
+from schemas import (
+    A1111BridgeAnalyzeRequest,
+    A1111BridgeSaveRequest,
+    CivitaiCollectionSyncRequest,
+    CivitaiCookieRequest,
+    CivitaiImportRequest,
+    CivitaiNsfwBackfillRequest,
+    CivitaiSearchRequest,
+    CollectionBulkMembershipRequest,
+    CollectionCreateRequest,
+    CollectionRenameRequest,
+    ComfyGenerateCompareRequest,
+    GenerationTemplateImportRequest,
+    GenerationTemplateResolveRequest,
+    GenerationTemplateUpdateRequest,
+    ImageUpdateRequest,
+    ParityCandidateAuditRequest,
+    SyncLabAnalyzeRequest,
+    SyncSessionCreateRequest,
+    SyncSessionStepUpdateRequest,
+    TaxonomyAliasCreateRequest,
+    TaxonomyBootstrapImportRequest,
+    TaxonomyConceptCreateRequest,
+    TaxonomyConceptUpdateRequest,
+    TaxonomyMergeRequest,
+    TaxonomyParentUpdateRequest,
+    TaxonomyPurgeRootsRequest,
+    TaxonomyTagAssociationRequest,
+    TaxonomyTagDetailsUpdateRequest,
+    TaxonomyTagMaintBulkDeleteRequest,
+    TaxonomyTagMaintPurgeRequest,
+    TaxonomyTagMaintUpdateRequest,
+    VariantGroupAddMembersRequest,
+    VariantGroupCreateRequest,
+    VariantGroupUpdateRequest,
 )
-from atelierai.civitai.civitai_api import CivitaiAPI
-from atelierai.civitai.civitai_image import CivitaiImage
-from atelierai.civitai.civitai import CivitaiPrivateScraper
-from atelierai.civitai.http_client import CivitaiRequestError
-from atelierai.civitai.response_archive import shard_parts
-from atelierai.task_manager import (
-    BackgroundTaskManager,
-    TaskCancelledError,
-    TaskContext,
+from services import a1111_parser_service as _a1111_svc
+from services.civitai_search_media import (
+    get_cached_media_path,
+    get_preserved_search_media,
+    record_ingested_media,
 )
-from atelierai.utils import PngRepacker, build_prompt_tag_payload
-from utils.url_helpers import build_civitai_url as _build_civitai_url
+from services.db_migrations import (
+    _backfill_civitai_base_model_ids as _backfill_civitai_base_model_ids,
+)
+from services.db_migrations import (
+    _backfill_civitai_users as _backfill_civitai_users,
+)
+from services.db_migrations import (
+    _backfill_user_tags_from_sidecars as _backfill_user_tags_from_sidecars,
+)
+from services.db_migrations import (
+    _backfill_user_tags_to_observations as _backfill_user_tags_to_observations,
+)
+from services.db_migrations import (
+    _ensure_artist_preference_blocked_column as _ensure_artist_preference_blocked_column,
+)
+from services.db_migrations import (
+    _ensure_artist_preference_skips_column as _ensure_artist_preference_skips_column,
+)
+from services.db_migrations import (
+    _ensure_base_model_id_column as _ensure_base_model_id_column,
+)
+from services.db_migrations import (
+    _ensure_blurhash_column as _ensure_blurhash_column,
+)
+from services.db_migrations import (
+    _ensure_civitai_cdn_url_column as _ensure_civitai_cdn_url_column,
+)
+from services.db_migrations import (
+    _ensure_civitai_creator_id_column as _ensure_civitai_creator_id_column,
+)
+from services.db_migrations import (
+    _ensure_civitai_deleted_at_column as _ensure_civitai_deleted_at_column,
+)
+from services.db_migrations import (
+    _ensure_civitai_hash_column as _ensure_civitai_hash_column,
+)
+from services.db_migrations import (
+    _ensure_civitai_image_id_column as _ensure_civitai_image_id_column,
+)
+from services.db_migrations import (
+    _ensure_civitai_post_id_column as _ensure_civitai_post_id_column,
+)
+from services.db_migrations import (
+    _ensure_civitai_post_title_index_columns as _ensure_civitai_post_title_index_columns,
+)
+from services.db_migrations import (
+    _ensure_civitai_search_media_columns as _ensure_civitai_search_media_columns,
+)
+from services.db_migrations import (
+    _ensure_civitai_user_banned_at_column as _ensure_civitai_user_banned_at_column,
+)
+from services.db_migrations import (
+    _ensure_civitai_user_columns as _ensure_civitai_user_columns,
+)
+from services.db_migrations import (
+    _ensure_civitai_uuid_column as _ensure_civitai_uuid_column,
+)
+from services.db_migrations import (
+    _ensure_clip_embedding_columns as _ensure_clip_embedding_columns,
+)
+from services.db_migrations import (
+    _ensure_collection_sync_columns as _ensure_collection_sync_columns,
+)
+from services.db_migrations import (
+    _ensure_concept_prototype_columns as _ensure_concept_prototype_columns,
+)
+from services.db_migrations import (
+    _ensure_expected_file_size_column as _ensure_expected_file_size_column,
+)
+from services.db_migrations import (
+    _ensure_file_hash_nonunique as _ensure_file_hash_nonunique,
+)
+from services.db_migrations import (
+    _ensure_image_lifecycle_columns as _ensure_image_lifecycle_columns,
+)
+from services.db_migrations import (
+    _ensure_image_variant_columns as _ensure_image_variant_columns,
+)
+from services.db_migrations import (
+    _ensure_is_corrupt_column as _ensure_is_corrupt_column,
+)
+from services.db_migrations import (
+    _ensure_observation_authority_term_unique_index as _ensure_observation_authority_term_unique_index,
+)
+from services.db_migrations import (
+    _ensure_observation_unique_constraint as _ensure_observation_unique_constraint,
+)
+from services.db_migrations import (
+    _ensure_original_file_name_column as _ensure_original_file_name_column,
+)
+from services.db_migrations import (
+    _ensure_promoted_metadata_columns as _ensure_promoted_metadata_columns,
+)
+from services.db_migrations import (
+    _ensure_search_link_search_id_nullable as _ensure_search_link_search_id_nullable,
+)
+from services.db_migrations import (
+    _ensure_user_negative_tags_column as _ensure_user_negative_tags_column,
+)
+from services.db_migrations import (
+    _ensure_user_nsfw_columns as _ensure_user_nsfw_columns,
+)
+from services.db_migrations import (
+    _ensure_user_tags_column as _ensure_user_tags_column,
+)
+from services.db_migrations import (
+    _seed_civitai_base_models as _seed_civitai_base_models,
+)
+from services.db_migrations import (
+    create_initial_data as create_initial_data,
+)
+from services.db_migrations import (
+    ensure_collection_civitai_mappings_table as _ensure_collection_civitai_mappings_table,
+)
+from services.db_migrations import (
+    rebuild_artist_preference_counters as rebuild_artist_preference_counters,
+)
 from services.gallery_filter_service import (
     apply_gallery_filter,
     parse_gallery_filter,
@@ -139,92 +297,22 @@ from services.gallery_query import GalleryQuery
 from services.gallery_tag_service import GalleryTagService
 from services.image_query_service import ImageQueryService
 from services.metadata_extraction import extract_civitai_nsfw_level
-from services.civitai_search_media import (
-    get_cached_media_path,
-    get_preserved_search_media,
-    record_ingested_media,
-)
 from services.model_reference_service import ModelReferenceService
 from services.taxonomy_service import TaxonomyService
-from services.db_migrations import (
-    _backfill_civitai_base_model_ids as _backfill_civitai_base_model_ids,
-    _backfill_civitai_users as _backfill_civitai_users,
-    _backfill_user_tags_from_sidecars as _backfill_user_tags_from_sidecars,
-    _backfill_user_tags_to_observations as _backfill_user_tags_to_observations,
-    _ensure_base_model_id_column as _ensure_base_model_id_column,
-    _ensure_blurhash_column as _ensure_blurhash_column,
-    _ensure_civitai_creator_id_column as _ensure_civitai_creator_id_column,
-    _ensure_civitai_deleted_at_column as _ensure_civitai_deleted_at_column,
-    _ensure_civitai_hash_column as _ensure_civitai_hash_column,
-    _ensure_civitai_image_id_column as _ensure_civitai_image_id_column,
-    _ensure_civitai_post_id_column as _ensure_civitai_post_id_column,
-    _ensure_civitai_cdn_url_column as _ensure_civitai_cdn_url_column,
-    _ensure_civitai_post_title_index_columns as _ensure_civitai_post_title_index_columns,
-    _ensure_civitai_search_media_columns as _ensure_civitai_search_media_columns,
-    _ensure_civitai_user_columns as _ensure_civitai_user_columns,
-    _ensure_civitai_user_banned_at_column as _ensure_civitai_user_banned_at_column,
-    _ensure_civitai_uuid_column as _ensure_civitai_uuid_column,
-    _ensure_collection_sync_columns as _ensure_collection_sync_columns,
-    ensure_collection_civitai_mappings_table as _ensure_collection_civitai_mappings_table,
-    _ensure_concept_prototype_columns as _ensure_concept_prototype_columns,
-    _ensure_clip_embedding_columns as _ensure_clip_embedding_columns,
-    _ensure_artist_preference_skips_column as _ensure_artist_preference_skips_column,
-    _ensure_artist_preference_blocked_column as _ensure_artist_preference_blocked_column,
-    _ensure_search_link_search_id_nullable as _ensure_search_link_search_id_nullable,
-    rebuild_artist_preference_counters as rebuild_artist_preference_counters,
-    _ensure_expected_file_size_column as _ensure_expected_file_size_column,
-    _ensure_file_hash_nonunique as _ensure_file_hash_nonunique,
-    _ensure_image_lifecycle_columns as _ensure_image_lifecycle_columns,
-    _ensure_image_variant_columns as _ensure_image_variant_columns,
-    _ensure_is_corrupt_column as _ensure_is_corrupt_column,
-    _ensure_observation_authority_term_unique_index as _ensure_observation_authority_term_unique_index,
-    _ensure_observation_unique_constraint as _ensure_observation_unique_constraint,
-    _ensure_original_file_name_column as _ensure_original_file_name_column,
-    _ensure_promoted_metadata_columns as _ensure_promoted_metadata_columns,
-    _ensure_user_negative_tags_column as _ensure_user_negative_tags_column,
-    _ensure_user_nsfw_columns as _ensure_user_nsfw_columns,
-    _ensure_user_tags_column as _ensure_user_tags_column,
-    _seed_civitai_base_models as _seed_civitai_base_models,
-    create_initial_data as create_initial_data,
+from utils.perf_metrics import perf_print, startup_timer
+from utils.url_helpers import build_civitai_url as _build_civitai_url
+
+from atelierai.civitai.civitai import CivitaiPrivateScraper
+from atelierai.civitai.civitai_api import CivitaiAPI
+from atelierai.civitai.civitai_image import CivitaiImage
+from atelierai.civitai.http_client import CivitaiRequestError
+from atelierai.civitai.response_archive import shard_parts
+from atelierai.task_manager import (
+    BackgroundTaskManager,
+    TaskCancelledError,
+    TaskContext,
 )
-from services import a1111_parser_service as _a1111_svc
-# populate_initial_data moved to services/db_migrations.py
-from schemas import (
-    ImageUpdateRequest,
-    CivitaiImportRequest,
-    CivitaiCollectionSyncRequest,
-    CivitaiNsfwBackfillRequest,
-    CivitaiCookieRequest,
-    CollectionCreateRequest,
-    CollectionRenameRequest,
-    CollectionBulkMembershipRequest,
-    TaxonomyAliasCreateRequest,
-    TaxonomyMergeRequest,
-    TaxonomyParentUpdateRequest,
-    TaxonomyConceptCreateRequest,
-    TaxonomyPurgeRootsRequest,
-    TaxonomyConceptUpdateRequest,
-    TaxonomyBootstrapImportRequest,
-    TaxonomyTagAssociationRequest,
-    TaxonomyTagDetailsUpdateRequest,
-    TaxonomyTagMaintUpdateRequest,
-    TaxonomyTagMaintBulkDeleteRequest,
-    TaxonomyTagMaintPurgeRequest,
-    GenerationTemplateImportRequest,
-    GenerationTemplateUpdateRequest,
-    GenerationTemplateResolveRequest,
-    A1111BridgeAnalyzeRequest,
-    A1111BridgeSaveRequest,
-    ComfyGenerateCompareRequest,
-    ParityCandidateAuditRequest,
-    CivitaiSearchRequest,
-    SyncLabAnalyzeRequest,
-    SyncSessionCreateRequest,
-    SyncSessionStepUpdateRequest,
-    VariantGroupCreateRequest,
-    VariantGroupUpdateRequest,
-    VariantGroupAddMembersRequest,
-)
+from atelierai.utils import PngRepacker, build_prompt_tag_payload
 
 IMAGE_LIBRARY_PATH = str(getattr(app_config, "IMAGE_LIBRARY_PATH", "image_library"))
 IMAGE_RESOURCES_PATH = str(
@@ -550,6 +638,8 @@ def search_suggest_impl(
     from services.query_model import filter_cache_key  # noqa: PLC0415
     from utils.cache import (  # noqa: PLC0415
         _build_search_cache_key as _util_build_key,
+    )
+    from utils.cache import (
         _search_cache_get as _util_cache_get,
     )
 
@@ -12838,9 +12928,7 @@ def _load_display_image_items_unified(
     using the same display-item pipeline as the legacy path but with a
     single unified filter entry point.
     """
-    import time as _time
-
-    _t0 = _time.perf_counter()
+    _t0 = time.perf_counter()
 
     # Parse first: included status terms targeting inactive rows (e.g.
     # status:civitai_deleted tombstones) require relaxing the base filter.
@@ -12930,8 +13018,12 @@ def _load_display_image_items_unified(
 
     images = images_query.all()
 
-    _t1 = _time.perf_counter()
-    print(f"[PERF] unified query: {_t1-_t0:.3f}s  rows={len(images)}")
+    _t1 = time.perf_counter()
+    perf_print(
+        "images.unified_query",
+        _t1 - _t0,
+        detail=f"rows={len(images)}",
+    )
 
     # --- Build display items (same pipeline as legacy) -------------------
     image_to_variant_group: dict[int, int] = {}
@@ -13052,9 +13144,13 @@ def _load_display_image_items_unified(
                 )
             total_count = base_count_query.scalar() or 0
 
-    _t2 = _time.perf_counter()
-    print(f"[PERF] unified display loop: {_t2-_t1:.3f}s  items={len(display_items)}")
-    print(f"[PERF] unified TOTAL: {_t2-_t0:.3f}s")
+    _t2 = time.perf_counter()
+    perf_print(
+        "images.unified_display_loop",
+        _t2 - _t1,
+        detail=f"items={len(display_items)}",
+    )
+    perf_print("images.unified_total", _t2 - _t0)
 
     return display_items, total_count, next_cursor
 
@@ -13132,9 +13228,7 @@ def _load_display_image_items(
             cached_result.get("next_cursor"),
         )
 
-    import time as _time
-
-    _t0 = _time.perf_counter()
+    _t0 = time.perf_counter()
 
     images_query = (
         db.query(ImageModel)
@@ -13155,29 +13249,47 @@ def _load_display_image_items(
         exclude_artist_names=exclude_artist_name,
         exclude_collection_names=exclude_collection_name,
     )
-    _t1 = _time.perf_counter()
-    print(f"[PERF] query build: {_t1-_t0:.3f}s")
+    _t1 = time.perf_counter()
+    perf_print("images.legacy_query_build", _t1 - _t0)
 
     generation_filtered_ids = _filter_image_ids_by_generation_software(
         images_query, generation_software
     )
-    _t2 = _time.perf_counter()
-    print(
-        f"[PERF] gen_sw filter: {_t2-_t1:.3f}s  ids={len(generation_filtered_ids) if generation_filtered_ids else 'skip'}"
+    _t2 = time.perf_counter()
+    perf_print(
+        "images.legacy_filter_gen_sw",
+        _t2 - _t1,
+        detail=(
+            f"ids={len(generation_filtered_ids)}"
+            if generation_filtered_ids
+            else "skip"
+        ),
     )
 
     nsfw_filtered_ids = _filter_image_ids_by_nsfw_ratings(images_query, nsfw_rating)
-    _t3 = _time.perf_counter()
-    print(
-        f"[PERF] nsfw_rating filter: {_t3-_t2:.3f}s  ids={len(nsfw_filtered_ids) if nsfw_filtered_ids else 'skip'}"
+    _t3 = time.perf_counter()
+    perf_print(
+        "images.legacy_filter_nsfw_rating",
+        _t3 - _t2,
+        detail=(
+            f"ids={len(nsfw_filtered_ids)}"
+            if nsfw_filtered_ids
+            else "skip"
+        ),
     )
 
     nsfw_safety_filtered_ids = _filter_image_ids_by_nsfw_safety_classes(
         images_query, nsfw_safety
     )
-    _t4 = _time.perf_counter()
-    print(
-        f"[PERF] nsfw_safety filter: {_t4-_t3:.3f}s  ids={len(nsfw_safety_filtered_ids) if nsfw_safety_filtered_ids else 'skip'}"
+    _t4 = time.perf_counter()
+    perf_print(
+        "images.legacy_filter_nsfw_safety",
+        _t4 - _t3,
+        detail=(
+            f"ids={len(nsfw_safety_filtered_ids)}"
+            if nsfw_safety_filtered_ids
+            else "skip"
+        ),
     )
 
     a1111_filtered_ids = _filter_image_ids_by_a1111_features(
@@ -13186,9 +13298,15 @@ def _load_display_image_items(
         a1111_regional_prompter=a1111_regional_prompter,
         a1111_adetailer=a1111_adetailer,
     )
-    _t5 = _time.perf_counter()
-    print(
-        f"[PERF] a1111 filter: {_t5-_t4:.3f}s  ids={len(a1111_filtered_ids) if a1111_filtered_ids else 'skip'}"
+    _t5 = time.perf_counter()
+    perf_print(
+        "images.legacy_filter_a1111",
+        _t5 - _t4,
+        detail=(
+            f"ids={len(a1111_filtered_ids)}"
+            if a1111_filtered_ids
+            else "skip"
+        ),
     )
 
     tag_filtered_ids = _filter_image_ids_by_tag_names(
@@ -13196,25 +13314,43 @@ def _load_display_image_items(
         include_tags=include_tag,
         exclude_tags=exclude_tag,
     )
-    _t5b = _time.perf_counter()
-    print(
-        f"[PERF] tag filter: {_t5b-_t5:.3f}s  ids={len(tag_filtered_ids) if tag_filtered_ids is not None else 'skip'}"
+    _t5b = time.perf_counter()
+    perf_print(
+        "images.legacy_filter_tags",
+        _t5b - _t5,
+        detail=(
+            f"ids={len(tag_filtered_ids)}"
+            if tag_filtered_ids is not None
+            else "skip"
+        ),
     )
 
     missing_data_filtered_ids = _filter_image_ids_by_missing_data(
         images_query, missing_data
     )
-    _t5c = _time.perf_counter()
-    print(
-        f"[PERF] missing_data filter: {_t5c-_t5b:.3f}s  ids={len(missing_data_filtered_ids) if missing_data_filtered_ids is not None else 'skip'}"
+    _t5c = time.perf_counter()
+    perf_print(
+        "images.legacy_filter_missing_data",
+        _t5c - _t5b,
+        detail=(
+            f"ids={len(missing_data_filtered_ids)}"
+            if missing_data_filtered_ids is not None
+            else "skip"
+        ),
     )
 
     missing_source_filtered_ids = _filter_image_ids_by_missing_source(
         images_query, missing_source
     )
-    _t5d = _time.perf_counter()
-    print(
-        f"[PERF] missing_source filter: {_t5d-_t5c:.3f}s  ids={len(missing_source_filtered_ids) if missing_source_filtered_ids is not None else 'skip'}"
+    _t5d = time.perf_counter()
+    perf_print(
+        "images.legacy_filter_missing_source",
+        _t5d - _t5c,
+        detail=(
+            f"ids={len(missing_source_filtered_ids)}"
+            if missing_source_filtered_ids is not None
+            else "skip"
+        ),
     )
 
     constrained_ids: Optional[set[int]] = None
@@ -13298,8 +13434,12 @@ def _load_display_image_items(
             images_query = images_query.limit(limit)
 
     images = images_query.all()
-    _t6 = _time.perf_counter()
-    print(f"[PERF] main query exec: {_t6-_t5:.3f}s  images={len(images)}")
+    _t6 = time.perf_counter()
+    perf_print(
+        "images.legacy_main_query_exec",
+        _t6 - _t5d,
+        detail=f"images={len(images)}",
+    )
 
     # --- Pre-load variant group memberships for fetched images ------------
     # Map image_id → first variant_group_id.  When grouping is enabled, the
@@ -13470,9 +13610,13 @@ def _load_display_image_items(
             )
             total_count = base_count_query.scalar() or 0
 
-    _t7 = _time.perf_counter()
-    print(f"[PERF] display loop: {_t7-_t6:.3f}s  items={len(display_items)}")
-    print(f"[PERF] TOTAL: {_t7-_t0:.3f}s")
+    _t7 = time.perf_counter()
+    perf_print(
+        "images.legacy_display_loop",
+        _t7 - _t6,
+        detail=f"items={len(display_items)}",
+    )
+    perf_print("images.legacy_total", _t7 - _t0)
 
     _search_cache_put(
         display_cache_key,
@@ -15837,11 +15981,14 @@ async def lifespan(app: FastAPI):
         )
     )
     print("Starting AtelierAI API...")
+    startup_timer.reset()
+    startup_timer.set_provider_status("app", "starting")
 
     # --- NEW SCHEMA VERSIONING LOGIC ---
     # Check if the database file exists at all (for sqlite only).
     db_file_path = None
     db_exists = True
+    _t_schema_check = time.perf_counter()
     if DATABASE_URL.startswith("sqlite:///"):
         db_file_path = os.path.abspath(
             os.path.expanduser(DATABASE_URL.replace("sqlite:///", "", 1))
@@ -15973,7 +16120,12 @@ async def lifespan(app: FastAPI):
                     "Automatic reset is unavailable; inspect/fix the database manually."
                 ) from e
 
+    startup_timer.step(
+        "db.schema_version_check", time.perf_counter() - _t_schema_check
+    )
+
     # Create tables and initial data if the DB doesn't exist
+    _t_db_init = time.perf_counter()
     if not db_exists:
         print("Creating new database and initial data...")
         Base.metadata.create_all(bind=engine, checkfirst=True)
@@ -15995,59 +16147,130 @@ async def lifespan(app: FastAPI):
         # If DB exists and is up-to-date, just run the data creation check
         create_initial_data()
 
+    startup_timer.step("db.init_and_seed", time.perf_counter() - _t_db_init)
+
     # Ensure any newly added tables exist for existing databases.
-    Base.metadata.create_all(bind=engine, checkfirst=True)
-    _ensure_image_lifecycle_columns()
-    _ensure_collection_sync_columns()
-    _ensure_civitai_search_media_columns()
-    _ensure_collection_civitai_mappings_table()
-    _ensure_user_nsfw_columns()
-    _ensure_civitai_uuid_column()
-    _ensure_civitai_hash_column()
-    _ensure_user_tags_column()
-    _ensure_user_negative_tags_column()
-    _ensure_observation_authority_term_unique_index()
-    _backfill_user_tags_to_observations()
-    _ensure_image_variant_columns()
-    _ensure_promoted_metadata_columns()
-    _ensure_original_file_name_column()
-    _ensure_blurhash_column()
-    _ensure_civitai_image_id_column()
-    _ensure_civitai_post_id_column()
-    _ensure_civitai_deleted_at_column()
-    _ensure_civitai_post_title_index_columns()
-    _ensure_civitai_cdn_url_column()
-    _ensure_civitai_user_columns()
-    _ensure_civitai_user_banned_at_column()
-    _ensure_civitai_creator_id_column()
-    _ensure_base_model_id_column()
-    _seed_civitai_base_models()
-    _backfill_civitai_base_model_ids()
-    _backfill_civitai_users()
-    _ensure_observation_unique_constraint()
-    _ensure_file_hash_nonunique()
-    _ensure_is_corrupt_column()
-    _ensure_expected_file_size_column()
-    _ensure_concept_prototype_columns()
-    _ensure_clip_embedding_columns()
-    _ensure_artist_preference_skips_column()
-    _ensure_artist_preference_blocked_column()
-    _ensure_search_link_search_id_nullable()
-    rebuild_artist_preference_counters()
+    with startup_timer.measure("db.create_all"):
+        Base.metadata.create_all(bind=engine, checkfirst=True)
+
+    # Ordered startup migrations.  Each step is timed individually via
+    # startup_timer so the startup report pinpoints slow migrations.
+    # NOTE: keep names aligned with services/db_migrations.py exports;
+    # the dev/startup_timing.py probe wraps these same module-level names.
+    _startup_migrations: list[tuple[str, Callable[[], None]]] = [
+        ("migrate.ensure_image_lifecycle_columns", _ensure_image_lifecycle_columns),
+        ("migrate.ensure_collection_sync_columns", _ensure_collection_sync_columns),
+        (
+            "migrate.ensure_civitai_search_media_columns",
+            _ensure_civitai_search_media_columns,
+        ),
+        (
+            "migrate.ensure_collection_civitai_mappings_table",
+            _ensure_collection_civitai_mappings_table,
+        ),
+        ("migrate.ensure_user_nsfw_columns", _ensure_user_nsfw_columns),
+        ("migrate.ensure_civitai_uuid_column", _ensure_civitai_uuid_column),
+        ("migrate.ensure_civitai_hash_column", _ensure_civitai_hash_column),
+        ("migrate.ensure_user_tags_column", _ensure_user_tags_column),
+        (
+            "migrate.ensure_user_negative_tags_column",
+            _ensure_user_negative_tags_column,
+        ),
+        (
+            "migrate.ensure_observation_authority_term_unique_index",
+            _ensure_observation_authority_term_unique_index,
+        ),
+        (
+            "migrate.backfill_user_tags_to_observations",
+            _backfill_user_tags_to_observations,
+        ),
+        ("migrate.ensure_image_variant_columns", _ensure_image_variant_columns),
+        (
+            "migrate.ensure_promoted_metadata_columns",
+            _ensure_promoted_metadata_columns,
+        ),
+        (
+            "migrate.ensure_original_file_name_column",
+            _ensure_original_file_name_column,
+        ),
+        ("migrate.ensure_blurhash_column", _ensure_blurhash_column),
+        ("migrate.ensure_civitai_image_id_column", _ensure_civitai_image_id_column),
+        ("migrate.ensure_civitai_post_id_column", _ensure_civitai_post_id_column),
+        (
+            "migrate.ensure_civitai_deleted_at_column",
+            _ensure_civitai_deleted_at_column,
+        ),
+        (
+            "migrate.ensure_civitai_post_title_index_columns",
+            _ensure_civitai_post_title_index_columns,
+        ),
+        ("migrate.ensure_civitai_cdn_url_column", _ensure_civitai_cdn_url_column),
+        ("migrate.ensure_civitai_user_columns", _ensure_civitai_user_columns),
+        (
+            "migrate.ensure_civitai_user_banned_at_column",
+            _ensure_civitai_user_banned_at_column,
+        ),
+        (
+            "migrate.ensure_civitai_creator_id_column",
+            _ensure_civitai_creator_id_column,
+        ),
+        ("migrate.ensure_base_model_id_column", _ensure_base_model_id_column),
+        ("migrate.seed_civitai_base_models", _seed_civitai_base_models),
+        (
+            "migrate.backfill_civitai_base_model_ids",
+            _backfill_civitai_base_model_ids,
+        ),
+        ("migrate.backfill_civitai_users", _backfill_civitai_users),
+        (
+            "migrate.ensure_observation_unique_constraint",
+            _ensure_observation_unique_constraint,
+        ),
+        ("migrate.ensure_file_hash_nonunique", _ensure_file_hash_nonunique),
+        ("migrate.ensure_is_corrupt_column", _ensure_is_corrupt_column),
+        (
+            "migrate.ensure_expected_file_size_column",
+            _ensure_expected_file_size_column,
+        ),
+        (
+            "migrate.ensure_concept_prototype_columns",
+            _ensure_concept_prototype_columns,
+        ),
+        ("migrate.ensure_clip_embedding_columns", _ensure_clip_embedding_columns),
+        (
+            "migrate.ensure_artist_preference_skips_column",
+            _ensure_artist_preference_skips_column,
+        ),
+        (
+            "migrate.ensure_artist_preference_blocked_column",
+            _ensure_artist_preference_blocked_column,
+        ),
+        (
+            "migrate.ensure_search_link_search_id_nullable",
+            _ensure_search_link_search_id_nullable,
+        ),
+        (
+            "migrate.rebuild_artist_preference_counters",
+            rebuild_artist_preference_counters,
+        ),
+    ]
+    for _step_name, _step_fn in _startup_migrations:
+        with startup_timer.measure(_step_name):
+            _step_fn()
 
     # --- CLIP provider auto-detection ---
+    _t_clip = time.perf_counter()
+    from config import (
+        CLIP_FORCE_CPU,
+        CLIP_LOCAL_ENABLED,
+        CLIP_MODEL_NAME,
+        CLIP_PEER_URL,
+        CLIP_PRETRAINED,
+    )
     from services.clip_provider import (
         LocalCLIPProvider,
         RemoteCLIPProvider,
-        set_clip_provider,
         close_http_client,
-    )
-    from config import (
-        CLIP_LOCAL_ENABLED,
-        CLIP_FORCE_CPU,
-        CLIP_PEER_URL,
-        CLIP_MODEL_NAME,
-        CLIP_PRETRAINED,
+        set_clip_provider,
     )
 
     clip_provider = None
@@ -16076,15 +16299,28 @@ async def lifespan(app: FastAPI):
         print("[CLIP] No provider available — CLIP features disabled")
 
     set_clip_provider(clip_provider)
+    startup_timer.step("clip.provider_init", time.perf_counter() - _t_clip)
+    if clip_provider is None:
+        startup_timer.set_provider_status("clip", "disabled")
+    elif hasattr(clip_provider, "ensure_loaded"):
+        startup_timer.set_provider_status("clip", "local-lazy")
+    else:
+        startup_timer.set_provider_status("clip", "remote")
 
     # Warm CLIP weights in the background so the first real request doesn't
     # pay the one-time load cost. Optional feature: if the warm-up fails,
     # lazy loading in the provider surfaces the error at first use instead.
     if clip_provider is not None and hasattr(clip_provider, "ensure_loaded"):
         def _warm_clip() -> None:
+            _t_warm = time.perf_counter()
             try:
                 clip_provider.ensure_loaded()  # type: ignore[attr-defined]
+                startup_timer.step(
+                    "clip.warmup_background", time.perf_counter() - _t_warm
+                )
+                startup_timer.set_provider_status("clip", "local-ready")
             except Exception as exc:  # noqa: BLE001 — fail-open warm-up
+                startup_timer.set_provider_status("clip", "error")
                 print(f"[CLIP] Background warm-up failed: {exc}")
 
         threading.Thread(
@@ -16107,6 +16343,125 @@ async def lifespan(app: FastAPI):
             )
         except Exception as exc:  # noqa: BLE001 — optional feature
             print(f"[browser-bridge] harvest auto-drain failed to start: {exc}")
+
+    # --- Startup metrics: gallery / taxonomy snapshot + report -------------
+    # Counts are gathered post-migration so they reflect the live schema;
+    # the provider is invoked lazily at report time.  Sums run on indexed
+    # columns only (COUNT / SUM over the images table) so this stays cheap
+    # even on very large libraries.
+    def _startup_gallery_stats() -> dict[str, Any]:
+        from models import (
+            AuthorityTerm as _AuthorityTerm,
+        )
+        from models import (
+            Concept as _Concept,
+        )
+        from models import (
+            ConceptAlias as _ConceptAlias,
+        )
+        from models import (
+            ImageConceptObservation as _ImageConceptObservation,
+        )
+        from models import (
+            ImageModel as _ImageModel,
+        )
+        from models import (
+            TagAuthority as _TagAuthority,
+        )
+
+        with SessionLocal() as db:
+            # Single scan of the images table yields total/active counts,
+            # per-status counts, AND the gallery size sum together — separate
+            # COUNT/SUM queries each rescanned the wide table (~2.5s apiece
+            # on a 46k-image library).
+            status_rows = (
+                db.query(
+                    _ImageModel.image_status,
+                    func.count(_ImageModel.id),
+                    func.sum(_ImageModel.file_size),
+                )
+                .group_by(_ImageModel.image_status)
+                .all()
+            )
+            images_total = sum(count for _, count, _ in status_rows)
+            image_status_counts = {
+                (status or "active"): int(count) for status, count, _ in status_rows
+            }
+            # Only active rows contribute to the gallery size.
+            gallery_size_bytes = sum(
+                int(size_bytes or 0)
+                for status, _, size_bytes in status_rows
+                if (status or "active") == "active"
+            )
+            authority_rows = (
+                db.query(_TagAuthority.name, func.count(_AuthorityTerm.id))
+                .outerjoin(_AuthorityTerm, _AuthorityTerm.authority_id == _TagAuthority.id)
+                .group_by(_TagAuthority.name)
+                .all()
+            )
+            stats: dict[str, Any] = {
+                "images_total": images_total,
+                "images_active": image_status_counts.get("active", 0),
+                "gallery_size_bytes": gallery_size_bytes,
+                "image_status_counts": image_status_counts,
+                "authority_term_counts": {
+                    (name or "unknown"): int(count) for name, count in authority_rows
+                },
+                "concepts_total": db.query(_Concept).count(),
+                "concepts_active": (
+                    db.query(_Concept)
+                    .filter(_Concept.status == "active")
+                    .count()
+                ),
+                "concept_aliases_total": db.query(_ConceptAlias).count(),
+                # NOTE: no per-source observation breakdown here — a filtered
+                # count over 2.2M rows is a full scan (~2s).  The indexed
+                # total below is cheap; per-source counts belong in the
+                # taxonomy review summary endpoint when needed.
+                "observations_total": db.query(_ImageConceptObservation).count(),
+            }
+        return stats
+
+    # Gather stats in a background thread — the single images-table scan can
+    # take seconds on a cold page cache (2.3GB DB) and must not delay
+    # readiness (every --reload restart stalls in-flight browser requests
+    # for the whole startup window).  report()/endpoint reuse the cached
+    # result via the provider; the report prints a pending note when the
+    # thread has not finished yet.
+    _gallery_stats: dict[str, Any] = {}
+
+    def _stats_provider() -> dict[str, Any]:
+        return _gallery_stats if _gallery_stats else {"pending": True}
+
+    startup_timer.set_gallery_stats_provider(_stats_provider)
+
+    def _gather_gallery_stats() -> None:
+        _t_stats = time.perf_counter()
+        nonlocal _gallery_stats
+        try:
+            _gallery_stats = _startup_gallery_stats()
+            startup_timer.step("metrics.gallery_stats", time.perf_counter() - _t_stats)
+        except Exception as exc:  # noqa: BLE001 — metrics must fail open
+            print(f"⚠️ Startup gallery stats unavailable: {exc}")
+
+    _stats_thread = threading.Thread(
+        target=_gather_gallery_stats, name="startup-stats", daemon=True
+    )
+    _stats_thread.start()
+
+    # Give the stats thread a brief chance to finish so the report usually
+    # includes the gallery snapshot, but never block readiness on it.  The
+    # thread keeps running past the join; late results still land in the
+    # snapshot/endpoint (``/api/utilities/startup-metrics").
+    try:
+        _join_timeout = float(os.getenv("ATELIER_STARTUP_STATS_JOIN_S", "1.5"))
+    except (TypeError, ValueError):
+        _join_timeout = 1.5
+    _stats_thread.join(timeout=max(0.0, _join_timeout))
+
+    startup_timer.finish()
+    startup_timer.set_provider_status("app", "ready")
+    print(startup_timer.report())
 
     print("AtelierAI API is ready to go!")
 
@@ -16184,17 +16539,17 @@ app.mount("/frontend/images", StaticFiles(directory="images"), name="frontend_im
 # routes take priority.  Legacy @app.* duplicates remain as dead-code fallbacks
 # until Phase 4.5 removes them.
 # ---------------------------------------------------------------------------
-from routers import health as _health_router_mod  # noqa: E402, PLC0415
-from routers import taxonomy as _taxonomy_router_mod  # noqa: E402, PLC0415
-from routers import images as _images_router_mod  # noqa: E402, PLC0415
-from routers import collections as _collections_router_mod  # noqa: E402, PLC0415
-from routers import generation as _generation_router_mod  # noqa: E402, PLC0415
-from routers import concept_review as _concept_review_router_mod  # noqa: E402, PLC0415
-from routers.civitai import router as _civitai_router  # noqa: E402, PLC0415
-from routers import models_tree as _models_tree_router_mod  # noqa: E402, PLC0415
-from routers import clip_router as _clip_router_mod  # noqa: E402, PLC0415
-from routers import visual_lookup as _visual_lookup_router_mod  # noqa: E402, PLC0415
 from routers import browser_bridge as _browser_bridge_router_mod  # noqa: E402, PLC0415
+from routers import clip_router as _clip_router_mod  # noqa: E402, PLC0415
+from routers import collections as _collections_router_mod  # noqa: E402, PLC0415
+from routers import concept_review as _concept_review_router_mod  # noqa: E402, PLC0415
+from routers import generation as _generation_router_mod  # noqa: E402, PLC0415
+from routers import health as _health_router_mod  # noqa: E402, PLC0415
+from routers import images as _images_router_mod  # noqa: E402, PLC0415
+from routers import models_tree as _models_tree_router_mod  # noqa: E402, PLC0415
+from routers import taxonomy as _taxonomy_router_mod  # noqa: E402, PLC0415
+from routers import visual_lookup as _visual_lookup_router_mod  # noqa: E402, PLC0415
+from routers.civitai import router as _civitai_router  # noqa: E402, PLC0415
 
 app.include_router(_health_router_mod.router)
 app.include_router(_taxonomy_router_mod.router, prefix="/api")
@@ -22184,8 +22539,8 @@ def civitai_auth_save_cookie(payload: CivitaiCookieRequest):
     """
     try:
         from atelierai.civitai.civitai_auth import (
-            _validate_token_with_civitai,
             _normalize_token,
+            _validate_token_with_civitai,
         )
     except ImportError:
         raise HTTPException(

@@ -206,6 +206,34 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _mirror_preserved_columns(record: PreservedSearchMedia) -> None:
+    """Best-effort mirror of preserved-media fields onto the search-images row.
+
+    The review view reads these columns to serve preserved bytes; without
+    the mirror a fresh preserve is invisible until some other path writes
+    it (observed 2026-10-07: keep-rating preserve wrote bytes + sidecar but
+    the plain preserve path never mirrored the columns).
+    """
+    try:
+        from database import SessionLocal
+        from models import CivitaiSearchImage
+
+        with SessionLocal() as db:
+            row = (
+                db.query(CivitaiSearchImage)
+                .filter(CivitaiSearchImage.civitai_image_id == record.image_id)
+                .first()
+            )
+            if row is not None:
+                row.preserved_media_path = record.relative_path
+                row.preserved_media_mime = record.mime_type
+                row.preserved_media_sha256 = record.sha256
+                row.preserved_source_url = record.source_url
+                db.commit()
+    except Exception:  # noqa: BLE001, S110 — DB mirror is best-effort
+        pass
+
+
 def preserve_search_media(
     image_id: int,
     metadata: dict[str, Any],
@@ -247,6 +275,7 @@ def preserve_search_media(
                     saved_at=datetime.now(timezone.utc).isoformat(),
                 )
                 _atomic_json(_sidecar_path(image_id), asdict(record))
+                _mirror_preserved_columns(record)
                 return record
             except (CivitaiRequestError, OSError, ValueError) as exc:
                 last_error = exc
@@ -358,27 +387,7 @@ def preserve_search_media_via_bridge(
             saved_at=datetime.now(timezone.utc).isoformat(),
         )
         _atomic_json(_sidecar_path(image_id), asdict(record))
-
-        # Mirror the path/mime columns onto the search-images row so the
-        # review view serves preserved bytes immediately.
-        try:
-            from database import SessionLocal
-            from models import CivitaiSearchImage
-
-            with SessionLocal() as db:
-                row = (
-                    db.query(CivitaiSearchImage)
-                    .filter(CivitaiSearchImage.civitai_image_id == image_id)
-                    .first()
-                )
-                if row is not None:
-                    row.preserved_media_path = record.relative_path
-                    row.preserved_media_mime = record.mime_type
-                    row.preserved_media_sha256 = record.sha256
-                    row.preserved_source_url = record.source_url
-                    db.commit()
-        except Exception:  # noqa: BLE001, S110 — DB mirror is best-effort
-            pass
+        _mirror_preserved_columns(record)
         return record
 
 

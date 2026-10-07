@@ -1738,9 +1738,63 @@ def rate_civitai_image(
         )
 
     db.commit()
+
+    # ── Deletion-proof "keep" ratings ───────────────────────────────────
+    # CivitAI removes entire portfolios on blacklisting/moderation and
+    # the assets are NEVER recoverable from their CDN afterwards (observed
+    # 2026-10: keep-rated 144066438/439 gone within 9 days of publishing;
+    # only locally-preserved bytes + archived metadata survived). A "keep"
+    # is the strongest intent signal we have — preserve the original in
+    # the background (server-side, best-effort, never blocks the rating;
+    # skips images already preserved, and skips "skip"/"discard" which
+    # express no archival intent).
+    if payload.rating == "keep":
+        _preserve_rating_in_background(payload, img)
+
     return CivitaiImageRatingResponse(
         status="ok", rating=payload.rating, is_excluded=is_excluded
     )
+
+
+def _preserve_rating_in_background(
+    payload: CivitaiImageRatingRequest, img: CivitaiSearchImage
+) -> None:
+    """Fire-and-forget preserve of a keep-rated image's original bytes.
+
+    Uses the plain preserve (candidate-URL ladder through the shared HTTP
+    client) — the rating path is NOT time-sensitive, so the paced queue is
+    fine. Never raises; failures simply mean the image stays unpreserved
+    (the fullscreen-capture and explicit-Save paths remain as other
+    chances to preserve it).
+    """
+    import threading  # noqa: PLC0415
+
+    image_id = int(payload.civitai_image_id)
+    metadata = {
+        "uuid": payload.uuid or getattr(img, "uuid", None),
+        "name": payload.file_name or getattr(img, "file_name", None),
+        "file_name": getattr(img, "file_name", None),
+        "image_url": payload.image_url or getattr(img, "image_url", None),
+    }
+
+    def _worker() -> None:
+        try:
+            from services.civitai_search_media import (  # noqa: PLC0415
+                get_preserved_search_media,
+                preserve_search_media,
+            )
+
+            if get_preserved_search_media(image_id) is not None:
+                return  # already local — nothing to do
+            preserve_search_media(image_id, metadata)
+        except Exception:  # noqa: BLE001, S110 — preservation is best-effort
+            pass
+
+    threading.Thread(
+        target=_worker,
+        name=f"preserve-keep-{image_id}",
+        daemon=True,
+    ).start()
 
 
 @router.get("/excluded-ids", response_model=dict)

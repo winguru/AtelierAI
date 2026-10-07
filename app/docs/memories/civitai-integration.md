@@ -156,6 +156,56 @@ via `atelierai.civitai.transport_log` (buffered daemon-thread writer; flush at
   — class-level monkeypatches get clobbered by suite-mate singleton
   initialization.
 
+### CivitAI deletions are permanent — preserve on keep-rating (2026-10-07)
+- **Policy reality**: CivitAI removes entire portfolios on moderation/
+  blacklisting; deleted assets 404 at CDN + B2 and inside an AUTHENTICATED
+  browser session — unrecoverable from their side ever (observed:
+  keep-rated 144066438/439 gone within 9 days of publishing; only archived
+  metadata survived — prompts/params recovered to
+  `image_resources/deleted_recoveries/`). Do NOT assume any asset persists
+  upstream; local bytes are the only guarantee.
+- **Keep-rating now preserves (server-side)**: `/api/civitai-search/rate`
+  with rating=keep fires a background-thread
+  `preserve_search_media` (best-effort, never blocks the rating, skips
+  already-preserved). A keep is the strongest archival-intent signal.
+- **Both preserve paths mirror DB columns** via shared
+  `_mirror_preserved_columns` — the plain path previously wrote bytes +
+  sidecar but never set `preserved_media_path`, making fresh preserves
+  invisible to the review view.
+- **Fullscreen capture debounce bug (fixed 2026-10-07)**: the OLD code
+  marked an image `_bridgeCaptureSeen` BEFORE the shared 1200ms debounce
+  timer fired — navigating within 1.2s (fast z/x review) cleared the
+  timer and the image was permanently marked captured without any fetch.
+  This silently lost ~51 keeps rated during a 9-day window. The seen-mark
+  now happens only when the timer fires.
+- **Backfill**: `app/scripts/backfill_keep_preserves.py` preserves the
+  keep-rated backlog (newest first — recent uploads vanish fastest);
+  resumable via `image_resources/backfill_keep_preserves_state.json`
+  (failures recorded; 404s are permanent deletions — don't blind-retry).
+- **Bridge evaluate timeout**: `browser_bridge.fetch()` now wraps
+  `page.evaluate` in `asyncio.wait_for` (BROWSER_BRIDGE_FETCH_TIMEOUT,
+  default 45s) — a wedged page context previously hung the endpoint
+  forever with no AbortSignal inside the page's own fetch().
+
+### Search Lab: no auto-search on refresh; mode in URL (2026-10-06)
+- Search mode NEVER auto-runs on page load/refresh — searches start only
+  from an explicit Search-button submit or a genuine NAVIGATION carrying
+  search params (link/form post from another page). Distinguished via
+  `performance.getEntriesByType('navigation')[0].type` ('reload' vs
+  'navigate') in `_navigationType()`. Reason: no search-cancel exists and
+  tRPC search can no longer filter by username, so a URL restoring a
+  username search re-fired an endless uncancellable query on every
+  refresh. On reload the form repopulates with the hint "Search criteria
+  restored — press Search to run."
+- `?mode=search|review|gallery` is part of the URL (`saveStateToUrl` on
+  every mode/rating/gallery load) so refresh returns to the same view.
+  Review sub-tab persists as `?rating=` (default 'keep' omitted); gallery
+  persists the browsed `?username=`. Review/gallery DO auto-load on
+  refresh (they read local data — that's the point of the persistence).
+- `loadStateFromUrl` returns state for mode-only URLs (review/gallery
+  need no search criteria); search-mode URLs still require q/tags/
+  baseModel/username.
+
 ### Browsed-id re-staging must be quarantined (fixed 2026-09-16)
 - Open `/images/{id}` tabs are re-staged on EVERY 30s drain tick; any staging
   fetch keyed on "row lacks uuid" re-fetches dead (404) or rate-limited ids

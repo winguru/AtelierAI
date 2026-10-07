@@ -139,6 +139,15 @@ class CivitaiBrowserBridge:
         except Exception:  # noqa: BLE001
             return 30000
 
+    def _fetch_timeout_s(self) -> float:
+        """Server-side ceiling for one in-page fetch (evaluate guard)."""
+        try:
+            import atelierai.config as app_config
+
+            return float(getattr(app_config, "BROWSER_BRIDGE_FETCH_TIMEOUT", 45.0))
+        except Exception:  # noqa: BLE001
+            return 45.0
+
     @staticmethod
     def _web_base_url() -> str:
         try:
@@ -461,7 +470,27 @@ class CivitaiBrowserBridge:
             init["headers"] = headers
 
         try:
-            result = await page.evaluate(self._FETCH_JS, {"url": url, "init": init})
+            # Timeout-guard the in-page evaluate: a wedged page context
+            # (long-lived tab across sidecar network changes) otherwise
+            # hangs the endpoint FOREVER — the in-page fetch() has no
+            # AbortSignal of its own. Observed 2026-10-07: every /fetch call
+            # timed out client-side while a fresh Playwright connection to
+            # the same sidecar worked fine.
+            result = await asyncio.wait_for(
+                page.evaluate(self._FETCH_JS, {"url": url, "init": init}),
+                timeout=self._fetch_timeout_s(),
+            )
+        except asyncio.TimeoutError:
+            return {
+                "ok": False,
+                "bridge": "evaluate-timeout",
+                "error": (
+                    f"in-page fetch exceeded {self._fetch_timeout_s():.0f}s "
+                    "(page context likely wedged — reconnect the bridge)"
+                ),
+                "elapsed_seconds": round(time.time() - started, 3),
+                "via": "browser-bridge",
+            }
         except Exception as exc:  # noqa: BLE001 — fail-open contract
             return {
                 "ok": False,

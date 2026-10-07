@@ -497,9 +497,23 @@
       window.BackgroundTaskPanel.create({ container: bgMount });
     }
 
-    // Restore state from URL if present — just repopulate form and search
+    // Restore state from URL if present — repopulate the form, restore the
+    // mode (Search/Review/Gallery), and auto-load ONLY the modes that read
+    // local data. Search mode NEVER auto-runs on load: an uncancellable
+    // query (e.g. a username that tRPC search can no longer filter by)
+    // would fire endlessly on every refresh. Search starts exclusively
+    // from an explicit Search-button submit (this page or a URL crafted
+    // by another page carrying search params).
     const saved = loadStateFromUrl();
     if (saved) {
+      if (saved.mode && saved.mode !== state.mode) {
+        state.mode = saved.mode;
+        updateModeUI();
+      }
+      if (saved.rating && ['keep', 'skip', 'discard', 'unrated', 'any'].includes(saved.rating)) {
+        state.reviewRating = saved.rating;
+        updateReviewRatingUI();
+      }
       els.search_query.value = saved.query;
       els.filter_tags.value = saved.tags;
       els.filter_sort.value = saved.sortBy;
@@ -508,7 +522,20 @@
       if (saved.nsfw) setNsfwVisibility(saved.nsfw, { fromUrl: true });
       els.filter_match.value = saved.match || 'last';
       syncHideFiltersFromUrl(saved);
-      executeSearch();
+      if (state.mode === 'review' || state.mode === 'gallery') {
+        // Review/gallery read local/curated data — restoring their view on
+        // refresh is the point of ?mode= persistence.
+        executeSearch();
+      } else if (_navigationType() !== 'reload') {
+        // Search mode reached via a real navigation (link or form post
+        // from another page carrying search params) — auto-run it.
+        executeSearch();
+      } else {
+        // Refresh of a search URL — repopulate only; wait for an explicit
+        // Search click. An uncancellable query (e.g. a username tRPC
+        // search can no longer filter by) must not re-fire forever.
+        setStatus('Search criteria restored — press Search to run.', '');
+      }
     } else {
       updateCivitaiUrlField();
     }
@@ -1027,6 +1054,15 @@
 
   function saveStateToUrl() {
     const p = new URLSearchParams();
+    // Mode is part of the URL so a refresh/re-open returns to the same
+    // view (Search / Review / Gallery) instead of defaulting to Search.
+    if (state.mode !== 'search') p.set('mode', state.mode);
+    if (state.mode === 'review' && state.reviewRating !== 'keep') {
+      p.set('rating', state.reviewRating);
+    }
+    if (state.mode === 'gallery' && state.galleryUsername) {
+      p.set('username', state.galleryUsername);
+    }
     const q = els.search_query.value.trim();
     const tags = els.filter_tags.value.trim();
     const sort = els.filter_sort.value;
@@ -1076,11 +1112,36 @@
     return '';
   }
 
+  /** How this document load was initiated ('navigate' | 'reload' | 'back_forward' | '').
+   *
+   * Distinguishes a page REFRESH (reload — do not auto-run a search) from
+   * a genuine NAVIGATION (link/form post from another page with search
+   * params — auto-run it), per the Navigation Timing Level 2 API.
+   * Returns '' when the API is unavailable (older browsers) — callers
+   * treat that conservatively as a navigation.
+   */
+  function _navigationType() {
+    try {
+      const navEntries = performance.getEntriesByType('navigation');
+      if (navEntries.length > 0) return navEntries[0].type || '';
+    } catch { /* not supported */ }
+    // Fallback for older browsers: a refresh typically has no referrer
+    // mismatch and navigating from another page usually does — but this is
+    // unreliable, so default to '' (treated as navigate).
+    return '';
+  }
+
   function loadStateFromUrl() {
     const p = new URLSearchParams(window.location.search);
-    if (!p.has('q') && !p.has('tags') && !p.has('baseModel') && !p.has('username')) return null;
+    // Mode is meaningful on its own (review/gallery don't need search
+    // criteria), so only require search params when the mode is search.
+    const mode = p.get('mode') || 'search';
+    const hasSearchParams = p.has('q') || p.has('tags') || p.has('baseModel') || p.has('username');
+    if (mode === 'search' && !hasSearchParams) return null;
 
     return {
+      mode: ['search', 'review', 'gallery'].includes(mode) ? mode : 'search',
+      rating: p.get('rating') || '',
       query: p.get('q') || '',
       tags: p.get('tags') || '',
       sortBy: p.get('sort') || '',
@@ -1473,6 +1534,7 @@
       if (state.mode === 'review') {
         state.offset = 0;
         state.hits = [];
+        saveStateToUrl();
         executeSearch();
       }
     });
@@ -2600,6 +2662,9 @@
     } else {
       setStatus('Enter a search query to get started.', '');
     }
+    // Reflect the mode in the URL immediately so a refresh returns to the
+    // same view (review/gallery persist; search keeps its criteria).
+    saveStateToUrl();
     _syncUnratedPolling();
     executeSearch();
   }
@@ -2760,6 +2825,8 @@
       checkAutoLoadIfAllHidden();
       fetchLibraryStatus();
       fetchReviewArtistFacets();
+      // Persist mode + rating so a refresh returns to this exact view.
+      if (!append) saveStateToUrl();
 
       const count = data.hits?.length || 0;
       if (count === 0 && !append) {
@@ -2860,6 +2927,8 @@
       applyHideFilters();
       checkAutoLoadIfAllHidden();
       fetchLibraryStatus();
+      // Persist mode + browsed username so a refresh returns to this view.
+      if (!append) saveStateToUrl();
 
       // Fullscreen was parked at the last visible tile waiting for this
       // page (navigation or post-rating advance) — move to the first new
@@ -3876,23 +3945,36 @@
   // the CDN. Best-effort: failures are silent (preview already works).
   const _bridgeCaptureSeen = new Set(); // civitaiId → already captured/skipped
   let _bridgeCaptureTimer = null;
+  let _bridgeCapturePending = null; // {id, hit, url} awaiting debounce settle
 
   function _capturePreviewOriginal(hit, url) {
     if (!hit?.id || !url) return;
     if (hit.preserved_url || _preloadCache.has(hit.id)) return; // already local
     if (_bridgeCaptureSeen.has(hit.id)) return;
-    _bridgeCaptureSeen.add(hit.id);
 
-    // Debounce rapid navigation — only settle on images actually dwelled on.
+    // Debounce rapid navigation — only capture images actually dwelled on.
+    // The "seen" mark is applied ONLY when the timer fires: marking it up
+    // front meant an image viewed for <1.2s (fast z/x review) was added to
+    // _bridgeCaptureSeen, the shared timer got cleared/rescheduled for the
+    // next image, and the previous one was NEVER captured — silently losing
+    // the only copy we'd ever have once CivitAI removed it (observed
+    // 2026-10: keep-rated 144066438/439 deleted upstream with no preserved
+    // bytes despite fullscreen review).
+    _bridgeCapturePending = { id: hit.id, hit, url };
     if (_bridgeCaptureTimer) clearTimeout(_bridgeCaptureTimer);
     _bridgeCaptureTimer = setTimeout(() => {
-      fetch(`/api/civitai-search/image/${hit.id}/preserve-via-bridge`, {
+      const pending = _bridgeCapturePending;
+      _bridgeCapturePending = null;
+      _bridgeCaptureTimer = null;
+      if (!pending || document.hidden || navigator.connection?.saveData) return;
+      _bridgeCaptureSeen.add(pending.id);
+      fetch(`/api/civitai-search/image/${pending.id}/preserve-via-bridge`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ id: hit.id, uuid: hit.uuid, name: hit.name }),
+        body: JSON.stringify({ id: pending.hit.id, uuid: pending.hit.uuid, name: pending.hit.name }),
       }).then(r => r.ok ? r.json() : null).then(d => {
         if (d && d.preserved) {
-          _preloadCache.set(hit.id, d.preserved_url);
+          _preloadCache.set(pending.id, d.preserved_url);
         }
       }).catch(() => { /* silent */ });
     }, 1200);

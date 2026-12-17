@@ -8,6 +8,11 @@
 ### user_tags injection
 The `ImageModel.user_tags` JSON column is NOT in the ImageData DTO. It is injected in `_load_display_image_items` only when sidecar JSON does not provide it. Any code that builds image display items must explicitly handle `user_tags`.
 
+### `metadata_created` is a real DTO field (2026-12-17)
+`ImageData.metadata_created` (ISO 8601 string) is the true creation/publication date from image metadata, promoted from the sidecar `civitai_data.normalized`. It is distinct from `date_created`/`date_modified`, which are file stat times (import time). `/api/query` sorts on it via the `mc:` keyset cursor and injects it into items directly; the single-image detail endpoint relies on the DTO.
+
+**DTO four-place rule:** a field must be registered in all four places or it is silently absent from one path: the dataclass declaration, `from_dict`, `from_db_record`, `to_dict`. Use `getattr(db_record, "<name>", None)` in `from_db_record` so an older database without the column cannot raise. Gotcha (2026-12-17): a batch edit reported the field as added when one of the four edits had failed. The field was missing for a whole session while tests stayed green, because the query path bypasses the DTO. After adding a DTO field, grep all four sites; do not rely on the edit tool's success message.
+
 ### Tag counting uses DB observations, not json_metadata
 Gallery tag counting queries `authority_terms` joined with `image_concept_observations` and `tag_authorities`. The old JSON-parsing functions are deprecated. Tag filtering still uses `Concept`/`ConceptAlias` + `ImageConceptObservation`. User tags not yet in `authority_terms` are supplemented by scanning `ImageModel.user_tags`.
 
@@ -31,13 +36,22 @@ In search (`_search_image_ids_phased`) the subtraction is tag-branch-only (`matc
 Cache gotcha: `index.html` loads `main.js` with a `?v=` cache-buster — bump it when shipping frontend fixes, or browsers serve stale JS and verification falsely fails.
 
 ## Key Files
+- `app/backend/services/display_item_builder.py` — display-item builders (extracted from main.py 2026-12-04, Phase 0 of unified gallery framework; shared helpers in `utils/media_meta.py`)
 - `app/backend/image_data.py` — `ImageData.from_db_record()`
-- `app/backend/main.py` — `_load_display_image_items()`, gallery tag counting functions
+- `app/backend/main.py` — `_load_display_image_items()`, gallery tag counting functions (builders now imported from the service)
+- `app/backend/services/gallery_query.py` — imports builders directly from `services.display_item_builder` (no more injected callables for builders)
 - `app/backend/services/image_query_service.py` — `filter_image_ids_by_tag_names()`
 - `app/backend/services/image_service.py` — image CRUD operations
 - `app/backend/routers/images.py` — image API endpoints
 - `app/frontend/js/main.js` — gallery, selected-image tag pipeline
 - `app/frontend/js/tree.js` — concept hierarchy tree UI
+
+### Phase-0 extraction invariants (2026-12-04)
+- Builders live in `services/display_item_builder.py`; config paths are read at CALL TIME via `atelierai.config` attributes (`_image_library_path()` / `_image_resources_path()` accessors) — never baked at import — so monkeypatching `app_config` works.
+- `main.py` keeps backward-compat aliases (`_build_display_items_for_image` etc.) imported from the service; loaders and `GalleryQuery` use the real module.
+- `OVERFETCH_FACTOR` is defined once in `display_item_builder` (private alias `_OVERFETCH_FACTOR` for main.py loaders; `gallery_query.py` imports it).
+- Shared leaf helpers (`guess_suffix`, `sha256_file`, `detect_downloaded_media`, `build_civitai_original_filename`, `extract_civitai_uuid_from_url_hash`, `normalize_mime_type`, `url_looks_like_video`) live in `utils/media_meta.py`. main.py keeps its own historical private copies for the import pipeline — `backend.main._detect_downloaded_media` patch targets keep working.
+- Parity is guarded by `tests/test_display_item_builder_snapshots.py` (golden JSON under `tests/__snapshots__/`, regenerate with `UPDATE_SNAPSHOTS=1`).
 
 ## Gotchas
 - Adding a column to `ImageModel` does NOT make it appear in `/images/` responses — must update both DTO and merge logic

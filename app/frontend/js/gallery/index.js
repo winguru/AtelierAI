@@ -72,34 +72,50 @@ export async function createGallery(config) {
     return engine.store.all();
   }
 
+  /** Index of the item currently shown in the lightbox. The lightbox tracks
+   *  its own position: deriving it from selection.activeKey meant that any
+   *  state where activeKey was null reset navigation to item 0. */
+  let fullscreenIndex = -1;
+
   function openFullscreenAt(key) {
     const items = orderedItems();
     const idx = items.findIndex((i) => i.key === key);
     if (idx === -1) return;
+    // The opened item becomes the cursor. Previously activeKey was only set
+    // when unset, so opening tile 40 with the cursor on tile 1 left Space and
+    // arrow navigation operating on tile 1 while the lightbox showed tile 40.
+    selection.setActive(key);
+    fullscreenIndex = idx;
     fullscreen.show(items[idx], {
       index: idx,
       total: items.length,
       selected: selection.has(key),
     });
-    if (!selection.activeKey) selection.setActive(key);
   }
 
-  async function navigateFullscreen(delta) {
+  async function navigateFullscreen(delta, extend = false) {
     const items = orderedItems();
     if (!items.length) return;
-    let idx = items.findIndex((i) => i.key === selection.activeKey);
-    if (idx === -1) idx = 0;
+    let idx = fullscreenIndex;
+    if (idx < 0 || idx >= items.length) {
+      // First navigation without a known position: start from the active item.
+      idx = items.findIndex((i) => i.key === selection.activeKey);
+      if (idx === -1) idx = 0;
+    }
     let next = idx + delta;
     if (next < 0) next = 0;
     if (next >= items.length) {
       if (engine.hasMore) {
         await engine.loadNextPage();
       }
-      next = Math.min(next, items.length - 1);
+      next = Math.min(next, orderedItems().length - 1);
     }
     const item = orderedItems()[next];
     if (item) {
-      selection.setActive(item.key);
+      const keys = orderedItems().map((i) => i.key);
+      if (extend) selection.selectRange(item.key, keys);
+      else selection.setActive(item.key);
+      fullscreenIndex = next;
       fullscreen.show(item, {
         index: next,
         total: orderedItems().length,
@@ -192,50 +208,161 @@ export async function createGallery(config) {
   // ── Keyboard ──
   document.addEventListener('keydown', (ev) => {
     if (fullscreen.isOpen()) {
+      // Shift+Arrow extends the selection from the anchor to the item moved
+      // to, mirroring the grid. Space toggles the viewed item and never moves.
+      const extend = ev.shiftKey;
       switch (ev.key) {
         case 'Escape': fullscreen.close(); break;
-        case 'ArrowLeft': navigateFullscreen(-1); break;
-        case 'ArrowRight': navigateFullscreen(1); break;
-        case ' ': ev.preventDefault(); if (selection.activeKey) selection.toggle(selection.activeKey); break;
-        default: break;
+        case 'ArrowLeft': navigateFullscreen(-1, extend); break;
+        case 'ArrowRight': navigateFullscreen(1, extend); break;
+        default:
+          if (ev.code === 'Space') {
+            ev.preventDefault();
+            if (selection.activeKey) selection.toggle(selection.activeKey);
+          }
+          break;
       }
       return;
     }
     const target = /** @type {HTMLElement} */ (ev.target);
     if (target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)) return;
+    // Match the physical key: ev.key for Space varies with modifiers/layout.
+    const isSpace = ev.code === 'Space';
+    // Shift+Arrow extends the selection from the anchor to the new active
+    // item (file-manager convention). Plain arrows only move the cursor.
+    const extend = ev.shiftKey;
     switch (ev.key) {
       case 'ArrowRight':
-      case 'ArrowDown': nudgeActive(1); break;
-      case 'ArrowLeft':
-      case 'ArrowUp': nudgeActive(-1); break;
-      case 'Home': nudgeActiveTo(0); break;
-      case 'End': nudgeActiveTo(engine.store.size - 1); break;
+      case 'ArrowLeft': nudgeActive(ev.key === 'ArrowRight' ? 1 : -1, extend); break;
+      // Up/Down move a ROW, not a single item. With no row in that direction
+      // they jump to the first/last item instead.
+      case 'ArrowDown': nudgeActiveRow(1, extend); break;
+      case 'ArrowUp': nudgeActiveRow(-1, extend); break;
+      case 'Home': nudgeActiveTo(0, extend); break;
+      case 'End': nudgeActiveTo(engine.store.size - 1, extend); break;
       case 'Enter': if (selection.activeKey) openFullscreenAt(selection.activeKey); break;
       case 'f': if (selection.activeKey) openFullscreenAt(selection.activeKey); break;
       case 'Escape': selection.clear(); break;
-      default: break;
+      default:
+        // Space toggles the ACTIVE item. Toggling used to clear activeKey when
+        // it deselected, which orphaned the cursor; it must stay put.
+        if (isSpace) {
+          ev.preventDefault();
+          if (selection.activeKey) selection.toggle(selection.activeKey);
+        }
+        break;
     }
   });
 
-  function nudgeActive(delta) {
+  function nudgeActive(delta, extend = false) {
     const keys = grid.visibleKeys();
     if (!keys.length) return;
     let idx = selection.activeKey ? keys.indexOf(selection.activeKey) : -1;
     idx = Math.max(0, Math.min(keys.length - 1, idx + delta));
-    selection.setActive(keys[idx]);
-    grid.scrollToKey(keys[idx]);
+    moveActiveTo(keys, idx, extend);
   }
 
-  async function nudgeActiveTo(idx) {
+  /** Move the cursor to keys[idx]; optionally extend the selection to it. */
+  function moveActiveTo(keys, idx, extend) {
+    const key = keys[idx];
+    if (extend) selection.selectRange(key, keys);
+    else selection.setActive(key);
+    grid.scrollToKey(key);
+    refreshRangePreview();
+  }
+
+  /**
+   * Move the cursor one rendered row up/down to the horizontally nearest
+   * tile. At the top/bottom row, go to the first/last visible item.
+   */
+  function nudgeActiveRow(rowDelta, extend = false) {
+    const keys = grid.visibleKeys();
+    if (!keys.length) return;
+    const from = selection.activeKey ?? keys[0];
+    const target = grid.keyAtRowOffset(from, rowDelta);
+    if (target) {
+      moveActiveTo(keys, keys.indexOf(target), extend);
+      return;
+    }
+    // No row in that direction: extreme case -> first / last item.
+    moveActiveTo(keys, rowDelta > 0 ? keys.length - 1 : 0, extend);
+  }
+
+  // ── Hover previews ──
+  // Blue on plain hover = "click makes this the active item".
+  // Orange with Ctrl/Cmd = "click adds this one item".
+  // Orange range with Shift = "click adds everything from the active item".
+  /** Tile key currently under the pointer, if any. @type {string|null} */
+  let hoveredKey = null;
+
+  function syncModifierClasses() {
+    document.body.classList.toggle('mod-toggle', modState.toggle);
+    document.body.classList.toggle('mod-range', modState.range);
+  }
+  const modState = { toggle: false, range: false };
+
+  function readModifiers(ev) {
+    modState.toggle = ev.ctrlKey || ev.metaKey;
+    modState.range = ev.shiftKey;
+    syncModifierClasses();
+  }
+
+  /**
+   * Repaint the Shift-range preview from the active item to whichever end
+   * moved last: the hovered tile, or the cursor itself when arrowing.
+   */
+  function refreshRangePreview() {
+    if (!modState.range || !selection.activeKey) {
+      grid.clearRangePreview();
+      return;
+    }
+    grid.showRangePreview(hoveredKey ?? selection.activeKey, selection.activeKey);
+  }
+
+  // Pointer position: track the hovered tile so Shift can range to it.
+  mounts.grid.addEventListener('pointerover', (/** @type {PointerEvent} */ ev) => {
+    const tile = /** @type {HTMLElement} */ (ev.target)?.closest?.('.gtile');
+    const key = tile?.dataset?.key ?? null;
+    if (key === hoveredKey) return;
+    hoveredKey = key;
+    refreshRangePreview();
+  });
+  mounts.grid.addEventListener('pointerleave', () => {
+    hoveredKey = null;
+    refreshRangePreview();
+  });
+
+  // Modifier keys: keydown/keyup keeps the body classes honest even when the
+  // modifier is pressed or released while the pointer is over the grid.
+  document.addEventListener('keydown', (/** @type {KeyboardEvent} */ ev) => {
+    readModifiers(ev);
+    if (ev.key === 'Shift') refreshRangePreview();
+  });
+  document.addEventListener('keyup', (/** @type {KeyboardEvent} */ ev) => {
+    readModifiers(ev);
+    if (ev.key === 'Shift') refreshRangePreview();
+  });
+  // Safety nets: never leave a modifier class stuck on.
+  window.addEventListener('blur', () => {
+    modState.toggle = false; modState.range = false;
+    syncModifierClasses();
+    grid.clearRangePreview();
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      modState.toggle = false; modState.range = false;
+      syncModifierClasses();
+      grid.clearRangePreview();
+    }
+  });
+
+  async function nudgeActiveTo(idx, extend = false) {
     while ((idx === engine.store.size - 1) && engine.hasMore && engine.store.size <= idx) {
       await engine.loadNextPage();
     }
     const keys = grid.visibleKeys();
     const clamped = Math.max(0, Math.min(keys.length - 1, idx));
-    if (keys[clamped]) {
-      selection.setActive(keys[clamped]);
-      grid.scrollToKey(keys[clamped]);
-    }
+    if (keys[clamped]) moveActiveTo(keys, clamped, extend);
   }
 
   // ── Toolbar (simple, page-local for Phase 1; GalleryToolbar integration

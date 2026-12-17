@@ -74,6 +74,9 @@ export function createFullscreen(mount, options = {}) {
     overlay.classList.remove('hidden');
     document.body.classList.add('gfullscreen-open');
 
+    // Selected state drives the orange outline around the media (the small ✓
+    // in the counter alone is easy to miss when the grid is hidden).
+    overlay.classList.toggle('is-selected', !!position.selected);
     counterEl.textContent = `${position.index + 1} / ${position.total}${position.selected ? ' ✓' : ''}`;
     nameEl.textContent = item.identity?.fileName || item.key;
 
@@ -84,16 +87,33 @@ export function createFullscreen(mount, options = {}) {
 
     if (item.type === 'video') {
       img.classList.add('hidden');
+      // Release any previously shown image so it cannot flash back.
+      img.removeAttribute('src');
+      img.classList.remove('loaded');
       video.classList.remove('hidden');
       const src = item.resources?.originals?.[0] || null;
       if (src && video.src !== new URL(src, location.href).href) video.src = src;
+      // Clear first: a video without a poster must not inherit the last one.
+      video.removeAttribute('poster');
       if (item.video?.posterUrl) video.poster = item.video.posterUrl;
       tierEl.textContent = 'video';
+      // Autoplay. `muted` is deliberately NOT touched: it lives on this one
+      // persistent element, so the user's choice via the native controls
+      // carries from video to video. If the browser refuses unmuted autoplay
+      // (no prior interaction / strict policy), fall back to muted playback
+      // rather than showing a frozen first frame.
+      autoplay(gen);
       return;
     }
 
+    // Image branch: tear the video down fully. Hiding it alone left a paused,
+    // source-bearing <video> in the DOM that stayed laid out next to the image.
     video.classList.add('hidden');
     video.pause?.();
+    video.removeAttribute('src');
+    video.removeAttribute('poster');
+    // load() flushes the detached source so the element releases its decoder.
+    try { video.load(); } catch { /* not critical */ }
     img.classList.remove('hidden');
 
     loader = progressiveLoad(item, {
@@ -114,6 +134,43 @@ export function createFullscreen(mount, options = {}) {
         else if (finalTier) tierEl.textContent = tierName(finalTier);
       },
     });
+  }
+
+  /**
+   * Start playback of the current video.
+   *
+   * Tries to honour the user's current mute state. Browsers block autoplay
+   * with sound until the page has been interacted with (and some block it
+   * outright), in which case we mute and retry so the video still plays.
+   * On success nothing about `muted` is changed, so an unmuted video stays
+   * unmuted for the next one — the user's setting persists across items.
+   *
+   * @param {number} gen generation this play belongs to
+   */
+  function autoplay(gen) {
+    const start = () => {
+      if (gen !== generation || !open) return; // navigated away meanwhile
+      const wasMuted = video.muted;
+      const attempt = video.play();
+      if (!attempt || typeof attempt.catch !== 'function') return;
+      attempt.catch((err) => {
+        if (gen !== generation || !open) return;
+        // Not an autoplay-policy rejection (e.g. aborted by navigation).
+        if (err?.name !== 'NotAllowedError') return;
+        if (wasMuted) return; // already muted and still refused — leave it
+        video.muted = true;
+        video.play().catch(() => {});
+      });
+    };
+    // A source that is still loading will reject play(); wait for it.
+    if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) { start(); return; }
+    // Otherwise wait for the first frame. An AbortController lets both
+    // listeners expire together, whichever fires first.
+    const waiter = new AbortController();
+    const opts = { once: true, signal: waiter.signal };
+    video.addEventListener('loadeddata', () => { waiter.abort(); start(); }, opts);
+    // Without this, a source that fails to load would leave the listener pending.
+    video.addEventListener('error', () => waiter.abort(), opts);
   }
 
   function close() {

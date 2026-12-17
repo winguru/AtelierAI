@@ -34,6 +34,18 @@ export class SelectionModel extends EventTarget {
     this.activeKey = null;
     /** @type {string|null} */
     this.anchorKey = null;
+    /** Keys covered by the current Shift-range, so it can be redrawn.
+     *  @type {string[]} */
+    this._rangeKeys = [];
+  }
+
+  /**
+   * Forget the current range. Call whenever the selection is replaced
+   * wholesale (single select, clear, setAll) so a later Shift-range can only
+   * ever retract what the range itself selected, never a hand-picked item.
+   */
+  _resetRange() {
+    this._rangeKeys = [];
   }
 
   _emit() {
@@ -68,22 +80,26 @@ export class SelectionModel extends EventTarget {
     this.selected = new Set([key]);
     this.activeKey = key;
     this.anchorKey = key;
+    this._resetRange();
     this._emit();
   }
 
   /**
-   * Ctrl/cmd click: toggle membership.
+   * Ctrl/cmd click: toggle membership. The clicked item becomes active
+   * whichever way the toggle goes — "active" means "the item being worked
+   * on" and is independent of whether it is selected.
    * @param {string} key
    */
   toggle(key) {
     if (this.selected.has(key)) {
       this.selected.delete(key);
-      if (this.activeKey === key) this.activeKey = null;
+      // The anchor was deselected: a later Shift-range has nothing to extend.
+      if (this.anchorKey === key) this.anchorKey = null;
     } else {
       this.selected.add(key);
-      this.activeKey = key;
       this.anchorKey = key;
     }
+    this.activeKey = key;
     this._emit();
   }
 
@@ -93,21 +109,41 @@ export class SelectionModel extends EventTarget {
    * @param {string[]} visibleKeys ordered keys currently rendered
    */
   selectRange(key, visibleKeys) {
-    const anchor = this.anchorKey ?? this.activeKey ?? key;
-    const start = visibleKeys.indexOf(anchor);
+    // The anchor is the ONE end of every Shift-range. Deliberately no
+    // fallback to activeKey: that made a "range" from a cursor that had never
+    // been selected, so Shift picked up items the user never chose. With no
+    // anchor there is nothing to extend, so it is a plain selection.
+    const anchor = this.anchorKey;
+    const start = anchor === null ? -1 : visibleKeys.indexOf(anchor);
     const end = visibleKeys.indexOf(key);
     if (start === -1 || end === -1) {
       this.selectSingle(key);
       return;
     }
     const [lo, hi] = start <= end ? [start, end] : [end, start];
-    for (let i = lo; i <= hi; i++) this.selected.add(visibleKeys[i]);
+    // A range is ONE adjustable selection. Drop what the previous range
+    // covered (so Shift+Left shrinks it) but keep anything selected
+    // individually via Space / Ctrl+click.
+    for (const k of this._rangeKeys ?? []) this.selected.delete(k);
+    this._rangeKeys = [];
+    for (let i = lo; i <= hi; i++) {
+      this.selected.add(visibleKeys[i]);
+      this._rangeKeys.push(visibleKeys[i]);
+    }
     this.activeKey = key;
     this._emit();
   }
 
   /**
    * Click entrypoint with modifier detection.
+   *
+   * Every click makes the clicked item ACTIVE, whatever the modifier; the
+   * modifier only decides what happens to the selection:
+   *   plain      -> select ONLY this item. Always replaces the previous
+   *                 selection, with no exceptions. Preserving the selection
+   *                 is what the modifier is for.
+   *   ctrl/cmd   -> toggle this one item, leaving the rest untouched.
+   *   shift      -> range from the anchor.
    * @param {string} key
    * @param {{ctrl?: boolean, shift?: boolean}} modifiers
    * @param {string[]} visibleKeys
@@ -118,11 +154,17 @@ export class SelectionModel extends EventTarget {
     else this.selectSingle(key);
   }
 
-  /** @param {string} key */
+  /**
+   * Move the active (highlighted) item WITHOUT touching the selection.
+   * Arrow-key navigation is cursor movement only; selecting is a separate,
+   * explicit act (Space to toggle, Shift+Arrow for a range). Adding the key
+   * here made every visited item silently selected, so Space then *deselected*
+   * it and the next move re-added it.
+   * @param {string} key
+   */
   setActive(key) {
     if (this.activeKey !== key) {
       this.activeKey = key;
-      if (key) this.selected.add(key);
       this._emit();
     }
   }
@@ -132,6 +174,7 @@ export class SelectionModel extends EventTarget {
     this.selected = new Set();
     this.activeKey = null;
     this.anchorKey = null;
+    this._resetRange();
     this._emit();
   }
 
@@ -155,7 +198,9 @@ export class SelectionModel extends EventTarget {
    */
   setAll(keys) {
     this.selected = new Set(keys);
-    if (this.activeKey && !this.selected.has(this.activeKey)) this.activeKey = null;
+    this._resetRange();
+    // The cursor is not a selection: replacing the selection (select-all,
+    // bulk operations) must not move or clear it.
     this._emit();
   }
 
@@ -172,6 +217,10 @@ export class SelectionModel extends EventTarget {
         this.selected.delete(k);
         changed = true;
       }
+    }
+    // Keep the range bookkeeping in step with the pruned selection.
+    if (this._rangeKeys?.some((k) => !known.has(k))) {
+      this._rangeKeys = this._rangeKeys.filter((k) => known.has(k));
     }
     if (this.activeKey && !known.has(this.activeKey)) this.activeKey = null;
     if (this.anchorKey && !known.has(this.anchorKey)) this.anchorKey = null;

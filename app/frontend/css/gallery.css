@@ -13,6 +13,11 @@
   --glab-ink-soft: #6f6659;
   --glab-accent: #c96a2d;
   --glab-accent-dark: #a8541d;
+  /* Active (cursor) colour. Blue is deliberately distinct from the orange
+     accent: blue = "click makes this the active item", orange = "click adds
+     to the selection". */
+  --glab-active: #2f6fd6;
+  --glab-active-soft: rgba(47, 111, 214, 0.28);
   --glab-stroke: #e5ddd1;
   --glab-shadow: 0 2px 10px rgba(43, 38, 32, 0.08);
   --glab-thumb-size: 165px;
@@ -27,6 +32,8 @@ body[data-theme='dark'] {
   --glab-ink-soft: #a1968a;
   --glab-accent: #e08a4f;
   --glab-accent-dark: #c96a2d;
+  --glab-active: #6aa2ff;
+  --glab-active-soft: rgba(106, 162, 255, 0.32);
   --glab-stroke: #382e26;
   --glab-shadow: 0 2px 12px rgba(0, 0, 0, 0.5);
 }
@@ -111,22 +118,99 @@ body.gfullscreen-open {
   background: var(--glab-panel-muted);
   overflow: hidden;
   cursor: pointer;
-  transition: border-color 0.12s ease, transform 0.12s ease;
+  /* Only transform animates. border-color/box-shadow must switch instantly:
+     the border colour encodes hover intent (blue vs orange), so a transition
+     would briefly show the wrong meaning. */
+  transition: transform 0.12s ease;
+}
+
+/* ── Tile interaction states ──
+   Colour language: hover previews what a click does to THIS item.
+     blue   = it ends up active and selected on its own / stays selected
+     orange = it is ADDED to the selection
+   Plain hover is always blue (a plain click makes it the only selection).
+   Ctrl/Cmd hover: orange on an unselected item (add), blue on a selected one
+   (it becomes active and is removed). Shift hover paints the hovered item and
+   the whole range back to the active item orange (range computed in JS:
+   .gtile.range-preview). */
+
+/* Active (cursor) item: a blue ring drawn OUTSIDE the tile so the image
+   can never cover it. The old rule used an inset outline that sat beneath
+   the thumbnail and was effectively invisible. */
+.gtile.active {
+  border-color: var(--glab-active);
+  box-shadow: 0 0 0 2px var(--glab-active);
 }
 
 .gtile:hover {
-  border-color: var(--glab-accent);
+  border-color: var(--glab-active);
+  box-shadow: 0 0 0 2px var(--glab-active-soft);
   transform: translateY(-1px);
+}
+
+/* Hover intent outranks "already selected": a plain click replaces the
+   selection, so even a selected tile previews BLUE on plain hover. */
+.gtile.selected:hover,
+.gtile.active.selected:hover {
+  border-color: var(--glab-active);
+  box-shadow: 0 0 0 2px var(--glab-active-soft);
+}
+
+/* The gallery manages its own cursor (.active) and handles keys at the
+   document level, so suppress the browser's focus ring on tiles: it would
+   otherwise linger on the last clicked tile as a second, competing cursor. */
+.gtile:focus {
+  outline: none;
+}
+
+/* Ctrl / Cmd held. The colour answers "what happens to THIS item?":
+   unselected -> orange (it will be added); selected -> blue (it will be
+   made active and REMOVED). The already-selected case must outrank the
+   generic modifier rule, hence the extra specificity. */
+body.mod-toggle .gtile:hover {
+  border-color: var(--glab-accent);
+  box-shadow: 0 0 0 2px rgba(201, 106, 45, 0.35);
+  --sel-ring: var(--glab-accent);
+}
+body.mod-toggle .gtile.selected:hover,
+body.mod-toggle .gtile.active.selected:hover {
+  border-color: var(--glab-active);
+  box-shadow: 0 0 0 2px var(--glab-active-soft);
+  /* Clicking will REMOVE it: the circle turns blue too, and loses its fill,
+     so there is a clear change from the selected look. */
+  --sel-ring: var(--glab-active);
+  --sel-fill: rgba(0, 0, 0, 0.35);
 }
 
 .gtile.selected {
   border-color: var(--glab-accent);
   box-shadow: 0 0 0 2px rgba(201, 106, 45, 0.35);
+  --sel-fill: var(--glab-accent);
 }
 
-.gtile.active {
-  outline: 2px solid var(--glab-ink-soft);
-  outline-offset: -4px;
+/* Both active AND selected: orange wins on the border (it is selected),
+   with a blue outer ring so the cursor is still findable. */
+.gtile.active.selected {
+  border-color: var(--glab-accent);
+  box-shadow: 0 0 0 2px var(--glab-accent), 0 0 0 4px var(--glab-active-soft);
+  --sel-fill: var(--glab-accent);
+}
+
+/* Shift held: the hovered item plus the range back to the active item.
+   These must outrank the plain-hover blue, so they carry the body class.
+   Every tile in the range gets an orange ring, so the range is unmistakable
+   even on tiles that are not (yet) selected. */
+body.mod-range .gtile.range-preview,
+body.mod-range .gtile.range-preview:hover {
+  border-color: var(--glab-accent);
+  box-shadow: 0 0 0 2px rgba(201, 106, 45, 0.35);
+  --sel-ring: var(--glab-accent);
+}
+/* The hovered end of the range is emphasised so it reads as "up to here". */
+body.mod-range .gtile.range-preview:hover {
+  border-color: var(--glab-accent-dark);
+  box-shadow: 0 0 0 3px rgba(201, 106, 45, 0.55);
+  --sel-ring: var(--glab-accent-dark);
 }
 
 .gtile-placeholder {
@@ -209,6 +293,18 @@ body.gfullscreen-open {
   background: rgba(180, 40, 30, 0.85);
 }
 
+/* ── Selection circle ──
+   The circle mirrors the tile's state so the two always reinforce each
+   other. Each rule that colours a tile also sets --sel-ring (circle border)
+   and --sel-fill on the tile; the circle just reads them.
+     selected           white ring, orange centre (solid = committed)
+     will be added      orange ring, dark centre (pending)
+     will be removed    blue ring, dark centre (pending removal)            */
+.gtile {
+  --sel-ring: rgba(255, 255, 255, 0.9);
+  --sel-fill: rgba(0, 0, 0, 0.35);
+}
+
 .gtile-selection {
   position: absolute;
   top: 6px;
@@ -216,14 +312,20 @@ body.gfullscreen-open {
   width: 18px;
   height: 18px;
   border-radius: 50%;
-  border: 2px solid rgba(255, 255, 255, 0.9);
-  background: rgba(0, 0, 0, 0.35);
+  border: 2px solid var(--sel-ring);
+  background: var(--sel-fill);
   pointer-events: none;
-  transition: background 0.12s ease;
+  /* Shown only when it means something: the tile is selected, or a modifier
+     key is held so it could be. A ring on every tile read as "multi-select is
+     always on". */
+  opacity: 0;
+  transition: opacity 0.12s ease, background 0.12s ease, border-color 0.12s ease;
 }
 
-.gtile.selected .gtile-selection {
-  background: var(--glab-accent);
+.gtile.selected .gtile-selection,
+body.mod-toggle .gtile-selection,
+body.mod-range .gtile-selection {
+  opacity: 1;
 }
 
 /* ── Toolbar ── */
@@ -356,6 +458,14 @@ body.gfullscreen-open {
   display: none;
 }
 
+/* Neither shared-ui.css nor this sheet defines a bare `.hidden` utility, so
+   fullscreen.js's img/video toggles had no effect: the <video> stayed laid
+   out beside every image (blank until a video was opened, then stuck there).
+   Scoped to the overlay so it cannot affect other pages' use of `hidden`. */
+.gfullscreen .hidden {
+  display: none;
+}
+
 .gfullscreen-media {
   position: relative;
   max-width: 92vw;
@@ -380,6 +490,21 @@ body.gfullscreen-open {
 .gfullscreen-video {
   max-width: 92vw;
   max-height: 88vh;
+}
+
+/* Selected item: an orange outline around the media itself. Applied to the
+   img/video element, which is sized to the picture, so the ring hugs the
+   image or video at any aspect ratio. box-shadow is used rather than
+   outline/border so it never affects layout or gets clipped. */
+.gfullscreen.is-selected .gfullscreen-img,
+.gfullscreen.is-selected .gfullscreen-video {
+  box-shadow: 0 0 0 3px var(--glab-accent), 0 0 18px 2px rgba(201, 106, 45, 0.45);
+}
+
+/* A slight inset so the ring reads as a frame rather than hugging the very
+   edge of the pixels, and a matching dark backdrop for contrast. */
+.gfullscreen.is-selected .gfullscreen-media {
+  padding: 6px;
 }
 
 .gfullscreen-placeholder {

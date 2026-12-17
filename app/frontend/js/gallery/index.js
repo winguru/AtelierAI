@@ -62,9 +62,17 @@ export async function createGallery(config) {
   }
 
   // ── Sidebar ──
+  // A MULTI-selection (2+) shows its summary. Otherwise the ACTIVE item drives
+  // the panel, so the cursor keys move the preview even when a different item
+  // happens to be selected (arrows no longer change the selection).
   function renderSidebar() {
-    const items = selection.keys().map((k) => engine.store.get(k)).filter(Boolean);
-    sidebar.render(items.length ? items : (selection.activeKey ? [engine.store.get(selection.activeKey)].filter(Boolean) : []));
+    const selected = selection.keys().map((k) => engine.store.get(k)).filter(Boolean);
+    if (selected.length >= 2) {
+      sidebar.render(selected);
+      return;
+    }
+    const active = selection.activeKey ? engine.store.get(selection.activeKey) : null;
+    sidebar.render(active ? [active] : selected);
   }
 
   // ── Fullscreen ──

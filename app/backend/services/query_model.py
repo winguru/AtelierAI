@@ -112,8 +112,9 @@ class ImagePageSpec(BaseModel):
         description="Opaque cursor from previous page response.",
     )
     sort: Literal[
-        "date_added", "date_created", "date_modified",
-        "file_size", "random", "relevance",
+        "date_added", "date_created", "date_modified", "metadata_created",
+        "file_size", "civitai_image_id", "civitai_post_id", "artist",
+        "random", "relevance",
     ] = "date_added"
     order: Literal["asc", "desc"] = "desc"
     group_variants: bool = Field(

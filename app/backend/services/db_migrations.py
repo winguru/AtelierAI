@@ -612,6 +612,37 @@ def _ensure_blurhash_column() -> None:
         )
 
 
+def _ensure_metadata_created_column() -> None:
+    """Add metadata_created column and seed from json_metadata.civitai.created_at.
+
+    Durable source per CIVITAI_ENVELOPE_RETENTION_DESIGN.md §7: the
+    civitai_data.normalized image.created_at in sidecars; the json_metadata
+    seed covers rows enriched before the envelope system existed.
+    """
+    with engine.begin() as connection:
+        existing = {
+            row[1]
+            for row in connection.execute(text("PRAGMA table_info(images)")).fetchall()
+        }
+        if "metadata_created" in existing:
+            return
+
+        connection.execute(
+            text("ALTER TABLE images ADD COLUMN metadata_created VARCHAR")
+        )
+        # Seed from the legacy json_metadata.civitai.created_at path (354 rows
+        # at audit time). Envelope-populated sidecars backfill via the
+        # promotion job (prototype step §9.5).
+        connection.execute(
+            text(
+                "UPDATE images SET metadata_created = "
+                "json_extract(json_metadata, '$.civitai.created_at') "
+                "WHERE json_extract(json_metadata, '$.civitai.created_at') "
+                "IS NOT NULL AND metadata_created IS NULL"
+            )
+        )
+
+
 def _ensure_civitai_image_id_column() -> None:
     """Add civitai_image_id column and index, then backfill from source_url."""
     with engine.begin() as connection:

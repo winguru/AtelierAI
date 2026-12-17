@@ -78,6 +78,12 @@ class ImageData:
     # BlurHash placeholder
     blurhash: Optional[str] = None
 
+    # True creation/publication date from image metadata (CivitAI createdAt),
+    # promoted from the sidecar's civitai_data section. ISO 8601 string.
+    # Distinct from date_created, which is the file's stat time. See
+    # docs/plans/CIVITAI_ENVELOPE_RETENTION_DESIGN.md (section 7).
+    metadata_created: Optional[str] = None
+
     # Variant grouping
     variant_group_key: Optional[str] = None
     variant_role: Optional[str] = None
@@ -140,6 +146,7 @@ class ImageData:
             civitai_uuid=data.get("civitai_uuid"),
             civitai_hash=data.get("civitai_hash"),
             blurhash=data.get("blurhash"),
+            metadata_created=data.get("metadata_created"),
             variant_group_key=data.get("variant_group_key"),
             variant_role=data.get("variant_role"),
             is_corrupt=data.get("is_corrupt"),
@@ -221,6 +228,12 @@ class ImageData:
             civitai_uuid=getattr(db_record, "civitai_uuid", None),
             civitai_hash=getattr(db_record, "civitai_hash", None),
             blurhash=getattr(db_record, "blurhash", None),
+            # getattr: tolerate a database that predates the column.
+            metadata_created=(
+                getattr(db_record, "metadata_created", None).isoformat()
+                if getattr(db_record, "metadata_created", None) is not None
+                else None
+            ),
             variant_group_key=getattr(db_record, "variant_group_key", None),
             variant_role=getattr(db_record, "variant_role", None),
             is_corrupt=getattr(db_record, "is_corrupt", None),
@@ -258,6 +271,7 @@ class ImageData:
             "civitai_uuid": self.civitai_uuid,
             "civitai_hash": self.civitai_hash,
             "blurhash": self.blurhash,
+            "metadata_created": self.metadata_created,
             "variant_group_key": self.variant_group_key,
             "variant_role": self.variant_role,
             "is_corrupt": self.is_corrupt,

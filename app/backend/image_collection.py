@@ -2414,6 +2414,36 @@ class ImageCollection:
             db_record,
             additional_data={"civitai": merged_json_metadata["civitai"]},
         )
+
+        # ── M1 envelope retention (CIVITAI_ENVELOPE_RETENTION_DESIGN.md) ──
+        # Upsert raw API evidence into the sidecar AFTER the legacy civitai
+        # write (write_section replaces only the civitai_data key, so landing
+        # last is safe) and BEFORE the commit. Fail-open by design.
+        if db_record.civitai_image_id:
+            try:
+                from services.civitai_envelope_wiring import (  # noqa: PLC0415
+                    enrich_image_envelopes,
+                )
+
+                enrich_image_envelopes(
+                    int(db_record.civitai_image_id),
+                    str(db_record.file_path),
+                    post_id=(
+                        int(db_record.civitai_post_id)
+                        if db_record.civitai_post_id
+                        else None
+                    ),
+                    library_path=str(self.library_path),
+                )
+            except Exception as exc:  # noqa: BLE001 — fail-open
+                import logging
+
+                logging.getLogger(__name__).debug(
+                    "envelope enrichment skipped for %s: %s",
+                    db_record.file_path,
+                    exc,
+                )
+
         self.db.commit()
         self.results["civitai_lookup_successes"] += 1
 

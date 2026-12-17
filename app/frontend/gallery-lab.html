@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Gallery Lab — Unified Framework Prototype</title>
+  <link rel="icon" type="image/svg+xml" href="/frontend/favicon.svg">
+  <link rel="stylesheet" href="/frontend/css/shared-ui.css">
+  <link rel="stylesheet" href="/frontend/css/gallery.css">
+</head>
+<body>
+  <div class="glab-shell">
+    <header class="glab-header">
+      <div>
+        <h1>Gallery Lab</h1>
+        <div class="glab-sub">Unified gallery framework prototype — Phase 1</div>
+      </div>
+      <div class="glab-provider-bar" id="provider-bar" role="tablist" aria-label="Data source">
+        <button type="button" class="glab-provider-btn active" data-provider="library" role="tab" aria-selected="true">Library</button>
+        <button type="button" class="glab-provider-btn" data-provider="memory" role="tab" aria-selected="false">Memory fixture</button>
+      </div>
+      <div class="header-actions">
+        <label class="toggle-wrap header-toggle-wrap" for="theme-toggle">
+          <input id="theme-toggle" type="checkbox">
+          <span>Dark mode</span>
+        </label>
+        <a class="btn ghost" href="/">← Gallery</a>
+        <a class="btn ghost" href="/frontend/search-lab.html">Search Lab</a>
+      </div>
+    </header>
+
+    <main class="glab-main">
+      <section class="glab-gallery">
+        <div id="gallery-toolbar-mount"></div>
+        <div class="glab-grid-scroll" id="grid-scroll">
+          <div class="glab-grid" id="gallery-grid"></div>
+        </div>
+      </section>
+      <aside class="glab-side" id="sidebar-mount"></aside>
+    </main>
+  </div>
+
+  <script src="/frontend/js/shared/preferences.js"></script>
+  <script src="/frontend/js/shared/infinite-scroll.js"></script>
+  <script type="module">
+    import { createGallery } from '/frontend/js/gallery/index.js';
+    import { createLocalLibraryProvider } from '/frontend/js/gallery/providers/local-library.js';
+    import { createMemoryProvider, makeItems } from '/frontend/js/gallery/providers/memory.js';
+
+    // Theme toggle (shared preferences module binds cookie + data-theme).
+    const themeToggle = document.getElementById('theme-toggle');
+    if (themeToggle && window.AtelierPreferences) {
+      window.AtelierPreferences.bindThemeToggle(themeToggle);
+    }
+
+    // Provider switching (lab-only affordance for A/B evaluation).
+    const providerBar = document.getElementById('provider-bar');
+    let currentView = null;
+
+    async function boot(providerKind) {
+      if (currentView) {
+        // Phase 1: full teardown by reloading state (single view at a time).
+        document.getElementById('gallery-grid').replaceChildren();
+      }
+      const provider = providerKind === 'memory'
+        ? createMemoryProvider(makeItems(300), { collectionId: 'memory-demo' })
+        : createLocalLibraryProvider({ pageSize: 120 });
+
+      currentView = await createGallery({
+        provider,
+        page: 'galleryLab' + (providerKind === 'memory' ? 'Mem' : 'Lib'),
+        mounts: {
+          grid: document.getElementById('gallery-grid'),
+          // The scroller (scroll events fire here, not on the inner grid):
+          gridScroll: document.getElementById('grid-scroll'),
+          sidebar: document.getElementById('sidebar-mount'),
+          toolbar: document.getElementById('gallery-toolbar-mount'),
+          fullscreen: document.body,
+        },
+        pageSize: 120,
+      });
+    }
+
+    providerBar?.addEventListener('click', (ev) => {
+      const btn = ev.target.closest('[data-provider]');
+      if (!btn || btn.classList.contains('active')) return;
+      providerBar.querySelectorAll('.glab-provider-btn').forEach((b) => {
+        b.classList.toggle('active', b === btn);
+        b.setAttribute('aria-selected', b === btn ? 'true' : 'false');
+      });
+      boot(btn.dataset.provider);
+    });
+
+    boot('library').catch((err) => {
+      console.error('[gallery-lab] boot failed', err);
+      const grid = document.getElementById('gallery-grid');
+      grid.innerHTML = '<p style="grid-column: 1 / -1; padding: 20px; color: var(--glab-ink-soft);">' +
+        'Failed to load library data. Is the backend running? (see console)</p>';
+    });
+  </script>
+</body>
+</html>

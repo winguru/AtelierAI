@@ -22,19 +22,23 @@ from __future__ import annotations
 import os
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 
+import sqlalchemy as sa
 from sqlalchemy import func, text
 from sqlalchemy.orm import Session, joinedload
 
 from models import (
+    Artist,
     AuthorityTerm,
     ImageConceptObservation,
     ImageModel,
     ImageVariantGroupMembership,
     TagAuthority,
 )
+from services.display_item_builder import OVERFETCH_FACTOR as _OVERFETCH_FACTOR
 from services.image_query_service import ImageQueryService
 from services.query_model import (
     GalleryFilter,
@@ -50,9 +54,6 @@ from services.query_model import (
     TopTag,
     filter_cache_key,
 )
-
-# Over-fetch multiplier when group_variants collapses rows.
-_OVERFETCH_FACTOR = 3
 
 # ── Unfiltered aggregate cache ──────────────────────────────────────────────
 # When constrained_ids is None (no filter), COUNT and tag aggregation are
@@ -77,6 +78,112 @@ def _get_unfiltered(key: str) -> Optional[Any]:
 def _set_unfiltered(key: str, value: Any) -> None:
     """Store value with current timestamp."""
     _unfiltered_cache[key] = (time.monotonic(), value)
+
+
+# ── Sort-aware keyset cursors ───────────────────────────────────────────
+# A cursor is either a bare id ("12345", id-sorted pages — the legacy
+# format) or "<prefix>:<key>:<id>" where prefix names the sort column
+# (e.g. "dm:...", "dc:...", "fs:...", "ci:...", "cp:...", "an:...").
+# The keyset WHERE clause mirrors the ORDER BY so cursor pages are
+# deterministic for every sort, not just id sorts.
+_CURSOR_PREFIX_TO_SORT = {
+    "dm": "date_modified",
+    "dc": "date_created",
+    "mc": "metadata_created",
+    "fs": "file_size",
+    "ci": "civitai_image_id",
+    "cp": "civitai_post_id",
+    "an": "artist",
+}
+_CURSOR_SORT_TO_PREFIX = {v: k for k, v in _CURSOR_PREFIX_TO_SORT.items()}
+_CURSOR_PREFIXES = frozenset(_CURSOR_PREFIX_TO_SORT)
+
+
+def _cursor_sort_column(sort: str):
+    """Map a sort literal to its (column, prefix) pair, or (None, None)
+    when the sort is id-based (bare-id cursor)."""
+    if sort == "date_modified":
+        return ImageModel.date_modified, "dm"
+    if sort == "date_created":
+        return ImageModel.date_created, "dc"
+    if sort == "metadata_created":
+        return ImageModel.metadata_created, "mc"
+    if sort == "file_size":
+        return ImageModel.file_size, "fs"
+    if sort == "civitai_image_id":
+        return ImageModel.civitai_image_id, "ci"
+    if sort == "civitai_post_id":
+        return ImageModel.civitai_post_id, "cp"
+    if sort == "artist":
+        return Artist.name, "an"
+    return None, None
+
+
+def _encode_cursor_value(value) -> str:
+    """Serialize a cursor key value (datetime/int/str) into a cursor string."""
+    if value is None:
+        return "null"
+    if hasattr(value, "isoformat"):
+        return value.isoformat()
+    return str(value)
+
+
+def _decode_cursor_key(prefix: str, raw: str):
+    """Decode a '<prefix>:<key>:<id>' cursor into (key_value, id).
+
+    The key value is parsed per the prefix's column type: ints for
+    numeric columns, ISO strings for datetimes, plain strings for names,
+    and None for the 'null' marker (nulls_last pages).
+    """
+    # raw looks like '<prefix>:<key>:<id>' — split from the RIGHT so keys
+    # containing ':' (artist names never do, but ISO datetimes could in
+    # exotic microsecond formats) survive.
+    body = raw.split(":", 1)[1] if ":" in raw else raw
+    key_part, id_part = body.rsplit(":", 1)
+    try:
+        cursor_id = int(id_part)
+    except (ValueError, TypeError):
+        return None
+    if key_part == "null":
+        return (None, cursor_id)
+    if prefix in ("fs", "ci", "cp"):
+        try:
+            return (int(key_part), cursor_id)
+        except (ValueError, TypeError):
+            return None
+    if prefix in ("dm", "dc", "mc"):
+        try:
+            return (datetime.fromisoformat(key_part), cursor_id)
+        except (ValueError, TypeError):
+            return (key_part, cursor_id)  # tolerate non-ISO legacy keys
+    return (key_part, cursor_id)  # "an": artist name string
+
+
+def _keyset_where_clause(sort: str, cursor_key, order: str):
+    """Build the keyset WHERE for a (key, id) cursor.
+
+    Mirrors ORDER BY <col> <dir>, id <dir> with nulls_last: rows strictly
+    PAST the cursor position. For DESC ordering the next rows have
+    SMALLER key values (col < key, or col = key AND id < cursor_id);
+    for ASC, larger. A NULL key cursor (trailing nulls block) yields no
+    further rows.
+    """
+    key_col, _prefix = _cursor_sort_column(sort)
+    if key_col is None:
+        return text("1 = 1")
+    key_value, cursor_id = cursor_key
+    if key_value is None:
+        # Cursor sits in the trailing NULL block: nothing follows it.
+        return text("1 = 0")
+    if order == "desc":
+        return sa.or_(
+            key_col < key_value,
+            sa.and_(key_col == key_value, ImageModel.id < cursor_id),
+        )
+    return sa.or_(
+        key_col > key_value,
+        sa.and_(key_col == key_value, ImageModel.id > cursor_id),
+    )
 
 
 class GalleryQuery:
@@ -490,60 +597,100 @@ class GalleryQuery:
             else:
                 images_query = images_query.filter(text("1 = 0"))
 
-        # Sort
+        # Sort — each branch builds the order-by column list. date_added uses
+        # the id (insertion order) as a stable proxy — order asc/desc
+        # distinguishes oldest/newest first. date_created/date_modified use
+        # nulls_last so undated rows cluster at the end deterministically;
+        # the id tiebreaker keeps pagination stable.
         sort = spec.sort
         order = spec.order
-        if sort in ("date_added", "last_added"):
-            if order == "desc":
-                images_query = images_query.order_by(ImageModel.id.desc())
-            else:
-                images_query = images_query.order_by(ImageModel.id.asc())
-        elif sort == "date_modified":
-            images_query = images_query.order_by(
-                ImageModel.date_modified.desc() if order == "desc"
-                else ImageModel.date_modified.asc()
-            )
+
+        def _asc(col):
+            return col.asc().nulls_last()
+
+        def _desc(col):
+            return col.desc().nulls_last()
+
+        if sort == "date_modified":
+            _order_cols = [ImageModel.date_modified, ImageModel.id]
+        elif sort == "date_created":
+            _order_cols = [ImageModel.date_created, ImageModel.id]
+        elif sort == "metadata_created":
+            # True creation/publication date from image metadata (envelope
+            # retention design §7) — NOT file stat times.
+            _order_cols = [ImageModel.metadata_created, ImageModel.id]
         elif sort == "file_size":
-            images_query = images_query.order_by(
-                ImageModel.file_size.desc() if order == "desc"
-                else ImageModel.file_size.asc()
-            )
+            _order_cols = [ImageModel.file_size, ImageModel.id]
         elif sort == "civitai_image_id":
-            col = ImageModel.civitai_image_id
-            if order == "desc":
-                images_query = images_query.order_by(col.desc().nulls_last())
-            else:
-                images_query = images_query.order_by(col.asc().nulls_last())
+            _order_cols = [ImageModel.civitai_image_id, ImageModel.id]
+        elif sort == "civitai_post_id":
+            # Post grouping: same-post images adjacent; nulls (non-civitai)
+            # last regardless of direction so they cluster at the end.
+            _order_cols = [ImageModel.civitai_post_id, ImageModel.id]
+        elif sort == "artist":
+            # Artist name via the artist relationship (outerjoin keeps
+            # artist-less images); nulls_last clusters them at the end.
+            images_query = images_query.outerjoin(ImageModel.artist)
+            _order_cols = [Artist.name, ImageModel.id]
+        elif sort == "random":
+            _order_cols = [func.random()]
         else:
-            # Default: id-based sort
-            if order == "desc":
-                images_query = images_query.order_by(ImageModel.id.desc())
-            else:
-                images_query = images_query.order_by(ImageModel.id.asc())
+            # date_added (default) and legacy "last_added": id insertion order.
+            _order_cols = [ImageModel.id]
+
+        if order == "desc":
+            images_query = images_query.order_by(*[_desc(c) for c in _order_cols])
+        else:
+            images_query = images_query.order_by(*[_asc(c) for c in _order_cols])
+
+        # Random sort is non-deterministic — keyset cursors are meaningless;
+        # fall back to offset pagination for it.
+        _cursor_keyset_ok = sort != "random"
 
         # Cursor / offset pagination
         use_overfetch = spec.group_variants
-        use_cursor = use_overfetch or spec.cursor is not None
+        # Keyset cursor: "id" for id-sorted pages, "sortkey:id" for column
+        # sorts (decoded below). Random uses offset fallback.
+        use_cursor = (use_overfetch or spec.cursor is not None) and _cursor_keyset_ok
         cursor_id = None
-        if spec.cursor is not None:
+        cursor_key = None  # (sort-column value, id) for keyset pages
+        if spec.cursor is not None and _cursor_keyset_ok:
+            raw_cursor = str(spec.cursor)
+            parts = raw_cursor.split(":", 1)
             try:
-                cursor_id = int(spec.cursor)
+                if len(parts) == 2 and parts[0] in _CURSOR_PREFIXES:
+                    # '<prefix>:<key>:<id>' — _decode_cursor_key parses both
+                    # the typed key value AND the trailing id.
+                    cursor_key = _decode_cursor_key(parts[0], raw_cursor)
+                    cursor_id = cursor_key[1] if cursor_key is not None else None
+                else:
+                    # Legacy bare-id cursor (id sort, or pre-multi-sort pages)
+                    cursor_id = int(raw_cursor)
             except (ValueError, TypeError):
                 cursor_id = None
+                cursor_key = None
 
-        if use_overfetch or cursor_id is not None:
-            if cursor_id is not None:
-                if order == "desc":
-                    images_query = images_query.filter(ImageModel.id < cursor_id)
-                else:
-                    images_query = images_query.filter(ImageModel.id > cursor_id)
+        if cursor_id is not None:
+            if cursor_key is not None:
+                images_query = images_query.filter(
+                    _keyset_where_clause(sort, cursor_key, order)
+                )
+            elif order == "desc":
+                images_query = images_query.filter(ImageModel.id < cursor_id)
+            else:
+                images_query = images_query.filter(ImageModel.id > cursor_id)
+        elif spec.cursor is not None and not _cursor_keyset_ok:
+            # Random sort with a cursor: fall back to offset approximation.
+            pass
+
+        if use_overfetch or (cursor_id is not None):
             if use_overfetch:
                 images_query = images_query.limit(limit * _OVERFETCH_FACTOR)
             else:
                 images_query = images_query.limit(limit)
+        elif spec.offset is not None and spec.offset > 0:
+            images_query = images_query.offset(spec.offset).limit(limit)
         else:
-            if spec.offset is not None and spec.offset > 0:
-                images_query = images_query.offset(spec.offset)
             images_query = images_query.limit(limit)
 
         images = images_query.all()
@@ -671,6 +818,12 @@ class GalleryQuery:
 
             merged["collection_names"] = [c.name for c in image.collections]
             merged["collection_ids"] = [c.id for c in image.collections]
+            # True metadata creation date (envelope retention design §7).
+            merged["metadata_created"] = (
+                image.metadata_created.isoformat()
+                if image.metadata_created is not None
+                else None
+            )
             merged["artist_name"] = (
                 image.artist.name if image.artist is not None else None
             )
@@ -713,8 +866,8 @@ class GalleryQuery:
         # Pagination info
         next_cursor: Optional[str] = None
         has_more = False
+        raw_count = len(display_items)
         if use_cursor or use_overfetch:
-            raw_count = len(display_items)
             overfetch_limit = limit * _OVERFETCH_FACTOR
             _overfetch_hit_ceiling = (
                 use_overfetch and len(_page_images) >= overfetch_limit
@@ -728,18 +881,46 @@ class GalleryQuery:
                 # `limit`, but the DB query hit its row ceiling — there are
                 # more rows beyond this page.
                 has_more = True
+            elif len(_page_images) >= limit:
+                # Cursor/overfetch path: full page of rows fetched — more
+                # rows likely exist.
+                has_more = True
+        elif len(_page_images) >= limit:
+            # Flat (offset) mode: a full page means more rows are likely;
+            # emit a cursor so clients can request the next page. Offset
+            # remains available for random sort (keyset is meaningless).
+            has_more = True
 
-            # Use the original page (before variant-group expansion) for the
-            # cursor so pagination stays deterministic.
-            if has_more and _page_images:
-                next_cursor = str(_page_images[-1].id)
-            elif _page_images and raw_count >= limit:
-                # Non-overfetch cursor path: page is full, set cursor so
-                # the frontend can request the next page.  The frontend
-                # defaults hasMore=true when a cursor is present.
-                next_cursor = str(_page_images[-1].id)
-            else:
-                next_cursor = None
+        # Use the original page (before variant-group expansion) for the
+        # cursor so pagination stays deterministic. Keyset cursors encode
+        # the sort column value; id sorts keep the legacy bare-id format.
+        def _emit_cursor(last_img) -> Optional[str]:
+            if last_img is None:
+                return None
+            if sort in ("date_modified", "date_created", "metadata_created",
+                        "file_size", "civitai_image_id", "civitai_post_id", "artist"):
+                if sort == "date_modified":
+                    key_val = last_img.date_modified
+                elif sort == "date_created":
+                    key_val = last_img.date_created
+                elif sort == "metadata_created":
+                    key_val = last_img.metadata_created
+                elif sort == "file_size":
+                    key_val = last_img.file_size
+                elif sort == "civitai_image_id":
+                    key_val = last_img.civitai_image_id
+                elif sort == "civitai_post_id":
+                    key_val = last_img.civitai_post_id
+                else:
+                    key_val = last_img.artist.name if last_img.artist else None
+                prefix = _CURSOR_SORT_TO_PREFIX[sort]
+                return f"{prefix}:{_encode_cursor_value(key_val)}:{last_img.id}"
+            return str(last_img.id)
+
+        if has_more and _page_images and sort != "random":
+            next_cursor = _emit_cursor(_page_images[-1])
+        else:
+            next_cursor = None
 
         # Total count
         if _total_count is not None:

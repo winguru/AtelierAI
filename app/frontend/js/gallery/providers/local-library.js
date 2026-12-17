@@ -21,6 +21,21 @@ import { normalizeItem, detectType } from '../core/model.js';
  * @param {number} index load order (fallback added-date)
  * @returns {import('../core/model.js').GalleryItem}
  */
+/**
+ * CivitAI returns one constant hash for every video ("U00000fQfQ…"), which is
+ * not a real blurhash: it decodes to solid black. Treating it as one made
+ * video tiles show a black placeholder whenever the thumbnail was not shown.
+ * Recognise it (and any obviously degenerate value) and report "no blurhash"
+ * so the normal fallbacks — the video's poster, else a neutral base — apply.
+ * @param {unknown} h
+ * @returns {boolean}
+ */
+function isRealBlurhash(h) {
+  if (typeof h !== 'string' || h.length < 6) return false;
+  if (/^U00+fQfQfQfQfQfQfQ/.test(h)) return false; // CivitAI's video placeholder
+  return true;
+}
+
 function fromDisplayItem(d, collectionId, index) {
   const v = (d.variants && d.variants[0]) || {};
   const fileHash = d.editable_file_hash || d.file_hash || d.group_primary_file_hash || null;
@@ -58,7 +73,7 @@ function fromDisplayItem(d, collectionId, index) {
       fileSize: d.file_size || v.file_size || 0,
     },
     resources,
-    blurhash: d.blurhash || d.civitai_hash || null,
+    blurhash: isRealBlurhash(d.blurhash) ? d.blurhash : (isRealBlurhash(d.civitai_hash) ? d.civitai_hash : null),
     status: d.resource_status === 'remote' ? 'remote' : (d.resource_status || 'available'),
     provenance: { origin: 'library', originDetail: d.resource_origin || null },
     dates: {

@@ -398,6 +398,30 @@ The engine emits groups as "cover item + member list + counts" (the `grouping` f
 
 **Consistency rule:** one grouping mode at a time; grouping mode is part of FilterState so it survives share/refresh.
 
+### 10.1 "Find similar" — dynamic, criteria-driven groupings (earmarked, not V1)
+
+Today every grouping is computed ahead of time on a fixed criterion (variants,
+identical, post). The next step is grouping that is **derived on demand from a
+chosen item**, so the user decides what "similar" means:
+
+- **Similarity criteria**, composable: same post (exists), visually identical
+  (exists), **visually similar** (TBD), same artist, same model / checkpoint,
+  shared tags, shared concept (enhanced tagging, CLIP properties).
+- **Behaviour**: pick an item → "find similar" → the grid shows a result set
+  ranked by the chosen criteria. This is a *view over the collection*, not a
+  stored group, so it stays consistent with "one collection of resources,
+  many views" (§3).
+- **Path to user-defined groups**: a result set the user wants to keep can be
+  promoted to a `manual` group. That gives arbitrary groupings without a
+  separate grouping system.
+- **Available signals**: sidecars already store `phash`, `dhash`, `whash`;
+  `images.best_phash_distance` and `video_poster_hash` exist. The perceptual
+  lab's similarity endpoints are the natural backend for "visually similar".
+  Blurhash is **not** a useful similarity signal (coarse colour average).
+- **Note for a later decision**: whether "visually similar" needs a richer
+  embedding (e.g. CLIP) beyond perceptual hashes is an open question, and is
+  the main piece of design work before this is built.
+
 ---
 
 ## 11. Sidebar, Detail & Fullscreen Preview
@@ -458,6 +482,7 @@ The engine emits groups as "cover item + member list + counts" (the `grouping` f
 | 2 (disk import) | Folder-scan collection endpoint: scan → manifest+shards → index → query | new `collection_index_service.py` + `routers/gallery_collections.py` | Low (new code only) |
 | 3 (civitai materialization) | Civitai query → materialized collection with refresh; transient-remote fields | `routers/civitai/search.py`, index service | Medium |
 | 4 (integration) | Migrate `index.html`, then `search-lab.html`, then other labs to the framework | frontend | High — separate plans per page |
+| deferred (data, not gallery) | Generate blurhashes for assets that lack one (local/ComfyUI imports, other sources). **Not urgent** (2026-12-17): the gallery already falls back to a video poster, else a neutral base, so nothing is invisible. When hashes are generated the gallery picks them up automatically via the existing `blurhash` field — no gallery change needed. Note: CivitAI's constant video hash (`U00000fQfQ…`) is a placeholder, not a blurhash; `local-library.js::isRealBlurhash` already rejects it. | `image_processor.py` (blurhash encode), `video_poster_hash.py` | Low |
 
 Phase 0 must land before framework work begins. Phases 1–3 are additive (new endpoints, additive response fields) and safe to develop alongside the prototype on `main`.
 

@@ -349,6 +349,27 @@ body.mod-range .gtile-selection {
   font-size: 13px;
 }
 
+/* Sort-direction toggle: matches the toolbar selects so it sits naturally
+   beside them. The arrow shows the current direction; aria-pressed marks
+   descending so it is visible at a glance without reading the glyph. */
+.gtoolbar .gorder {
+  padding: 6px 12px;
+  border: 1px solid var(--glab-stroke);
+  border-radius: 8px;
+  background: var(--glab-bg);
+  color: var(--glab-ink);
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+  min-width: 36px;
+}
+.gtoolbar .gorder:hover {
+  border-color: var(--glab-active);
+}
+.gtoolbar .gorder[aria-pressed='true'] {
+  background: var(--glab-panel-muted);
+}
+
 .gtoolbar .gsearch {
   min-width: 200px;
   flex: 0 1 260px;

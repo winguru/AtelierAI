@@ -413,18 +413,27 @@ export async function createGallery(config) {
       onFilterChanged();
     });
 
-    // Order
-    const order = document.createElement('select');
+    // Order: a one-click toggle rather than a two-option dropdown. Shows an
+    // arrow for the CURRENT direction; clicking flips it.
+    const order = document.createElement('button');
+    order.type = 'button';
     order.className = 'gorder';
-    for (const [v, l] of [['desc', 'Desc'], ['asc', 'Asc']]) {
-      const opt = document.createElement('option');
-      opt.value = v;
-      opt.textContent = l;
-      if (filter.order === v) opt.selected = true;
-      order.appendChild(opt);
-    }
-    order.addEventListener('change', () => {
-      filter.order = order.value;
+    const renderOrder = () => {
+      const desc = filter.order !== 'asc';
+      order.textContent = desc ? '↓' : '↑';
+      order.setAttribute('aria-pressed', desc ? 'true' : 'false');
+      order.title = desc ? 'Descending — click for ascending' : 'Ascending — click for descending';
+      order.setAttribute('aria-label', order.title);
+    };
+    // Clear (and any state restore) sets `order.value`; forward that to the button.
+    Object.defineProperty(order, 'value', {
+      get: () => filter.order,
+      set: (v) => { filter.order = v; renderOrder(); },
+    });
+    renderOrder();
+    order.addEventListener('click', () => {
+      filter.order = filter.order === 'asc' ? 'desc' : 'asc';
+      renderOrder();
       onFilterChanged();
     });
 

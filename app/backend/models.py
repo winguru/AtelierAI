@@ -1737,6 +1737,9 @@ class CivitaiSearchImage(Base):
     preserved_media_mime = Column(String, nullable=True)
     preserved_media_sha256 = Column(String, nullable=True)
     preserved_source_url = Column(Text, nullable=True)
+    # Blurhash computed from the video's poster frame — replaces the constant
+    # placeholder CivitAI serves for all videos (dedupe/"Identical" filter).
+    video_poster_hash = Column(String, nullable=True)
     tags = Column(JSON, nullable=True)
     generation_prompt = Column(Text, nullable=True)
     generation_models = Column(JSON, nullable=True)

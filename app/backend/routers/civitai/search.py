@@ -1515,7 +1515,16 @@ def _upsert_search_image(db: Session, hit: CivitaiImageRatingRequest) -> Civitai
     img.artist_id = hit.artist_id
     img.artist_name = hit.artist_name
     img.file_name = hit.file_name
-    img.blurhash = hit.blurhash
+    # Never store CivitAI's constant video placeholder as the row hash —
+    # it would collide every video in the "Identical" dedupe. Video rows
+    # get a real poster-frame hash via the video_poster_hash service once
+    # bytes are preserved.
+    from services.video_poster_hash import is_video_placeholder_hash  # noqa: PLC0415
+
+    if hit.blurhash and not is_video_placeholder_hash(hit.blurhash):
+        img.blurhash = hit.blurhash
+    elif not hit.blurhash:
+        img.blurhash = None
     img.uuid = hit.uuid
     img.file_size = hit.file_size
     img.image_url = hit.image_url
@@ -1955,9 +1964,21 @@ def _build_hit_from_search_image(img: CivitaiSearchImage) -> dict[str, Any]:
     if preserved_url:
         hit["preserved_url"] = preserved_url
 
-    if img.blurhash:
-        hit["hash"] = img.blurhash
-        hit["blurhash"] = img.blurhash
+    # Hash for dedupe/placeholders: videos get a REAL blurhash computed
+    # from their poster frame when available. The stored CivitAI hash is a
+    # constant placeholder for every video upload (solid-black frame) —
+    # serving it made the "Identical" filter hide visually-distinct
+    # videos. When no poster hash exists yet, videos carry NO hash so they
+    # never dedupe against anything (images keep their per-image hash).
+    if is_video:
+        effective_hash = img.video_poster_hash
+    elif img.blurhash:
+        effective_hash = img.blurhash
+    else:
+        effective_hash = None
+    if effective_hash:
+        hit["hash"] = effective_hash
+        hit["blurhash"] = effective_hash
 
     if img.artist_name:
         # Include the CivitAI user id so ``_artist_profile_key`` resolves to

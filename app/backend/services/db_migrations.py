@@ -170,6 +170,11 @@ def _ensure_civitai_search_media_columns() -> None:
             "preserved_media_mime": "VARCHAR",
             "preserved_media_sha256": "VARCHAR",
             "preserved_source_url": "TEXT",
+            # Real blurhash computed from the video's poster frame (ffmpeg).
+            # CivitAI's API returns a CONSTANT placeholder hash for videos
+            # ('U00000fQ…', solid-black frame) shared by all uploads —
+            # leaving dedupe against it hides visually-distinct videos.
+            "video_poster_hash": "VARCHAR",
         }
         for column, column_type in additions.items():
             if column not in existing:

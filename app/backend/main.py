@@ -8802,6 +8802,8 @@ def _ensure_civitai_metadata_for_existing_image(
                     int(image.civitai_post_id) if image.civitai_post_id else None
                 ),
                 library_path=IMAGE_LIBRARY_PATH,
+                db=db,
+                image_pk=int(image.id),
             )
         except Exception as exc:  # noqa: BLE001 — fail-open
             logger.debug(

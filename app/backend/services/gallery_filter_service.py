@@ -24,6 +24,9 @@ from sqlalchemy.orm import Query, Session
 
 from models import (
     CivitaiModel,
+    GenerationProcess,
+    GenerationPrompt,
+    GenerationResource,
     ImageConceptObservation,
     ImageModel,
     ModelObservation,
@@ -331,6 +334,162 @@ def _apply_relational_filters(
         if ids is not None:
             images_query = images_query.filter(ImageModel.id.in_(ids))
 
+    # --- CivitAI generation attributes (base_model / checkpoint / lora / prompt) ---
+    images_query = _apply_generation_attribute_filters(images_query, parsed)
+
+    return images_query
+
+
+# ---------------------------------------------------------------------------
+# Generation-attribute filters (CivitAI)
+#
+# These compile to correlated EXISTS subqueries against the normalized
+# generation_* tables rather than materialising Python ID sets, so the
+# database does the work (plan §8: no client-side filtering). Values are
+# matched against ``normalized_name`` / ``base_model_name``, which the
+# backfill writes lower-cased, so callers get case-insensitive equality.
+# ---------------------------------------------------------------------------
+
+def _resource_exists(
+    resource_type: str,
+    column,
+    values: list[str],
+    *,
+    negate: bool,
+):
+    """``ImageModel.id IN (images having a <resource_type> row whose <column> is in values)``.
+
+    ``negate=True`` yields ``NOT IN``. Using ``.correlate(None)`` keeps the
+    subquery uncorrelated so SQLite can evaluate it once per query.
+    """
+    normalized = [str(v).strip().lower() for v in values if v and str(v).strip()]
+    if not normalized:
+        return None
+    ids_sq = (
+        select(GenerationProcess.image_id)
+        .join(GenerationResource, GenerationResource.process_id == GenerationProcess.id)
+        .where(GenerationResource.resource_type == resource_type)
+        .where(column.in_(normalized))
+        .correlate(None)
+    )
+    if negate:
+        return ImageModel.id.notin_(ids_sq)
+    return ImageModel.id.in_(ids_sq)
+
+
+def _base_model_exists(values: list[str], *, negate: bool):
+    """Images using any of ``values`` as base model.
+
+    ``base_model_name`` is recorded on every resource (checkpoint *and*
+    lora rows), so this matches across all resource types — an image whose
+    only indexed resource is a LoRA still has a knowable base model.
+    """
+    normalized = [str(v).strip().lower() for v in values if v and str(v).strip()]
+    if not normalized:
+        return None
+    # base_model_name keeps CivitAI's display casing ("Pony", "SDXL 1.0");
+    # match on lower() so the filter is case-insensitive. Backed by the
+    # functional index ix_gen_res_base_model_lower.
+    ids_sq = (
+        select(GenerationProcess.image_id)
+        .join(GenerationResource, GenerationResource.process_id == GenerationProcess.id)
+        .where(func.lower(GenerationResource.base_model_name).in_(normalized))
+        .correlate(None)
+    )
+    if negate:
+        return ImageModel.id.notin_(ids_sq)
+    return ImageModel.id.in_(ids_sq)
+
+
+def _prompt_exists(terms: list[str], *, negate: bool):
+    """Images whose positive or negative prompt contains every term (AND).
+
+    Case-insensitive substring match. With ``negate=True`` the image must
+    contain none of the terms.
+    """
+    cleaned = [str(t).strip() for t in terms if t and str(t).strip()]
+    if not cleaned:
+        return None
+
+    def _ids_containing(term: str):
+        return (
+            select(GenerationProcess.image_id)
+            .join(GenerationPrompt, GenerationPrompt.process_id == GenerationProcess.id)
+            .where(GenerationPrompt.prompt_text.ilike(f"%{term}%"))
+            .correlate(None)
+        )
+
+    if negate:
+        # Image must contain none of the terms.
+        return and_(*[ImageModel.id.notin_(_ids_containing(t)) for t in cleaned])
+    # Every term must appear somewhere in the image's prompts.
+    return and_(*[ImageModel.id.in_(_ids_containing(t)) for t in cleaned])
+
+
+def _apply_generation_attribute_filters(images_query: Query, parsed: ParsedGalleryFilter) -> Query:
+    """Apply ``base_model:`` / ``checkpoint:`` / ``lora:`` / ``resource_type:`` / ``prompt:``.
+
+    Included terms are ANDed across types and OR-ed within a type's values
+    (matching the tag filter's include semantics: any-of within the group).
+    Excluded terms remove images matching any of the values.
+
+    ``checkpoint:`` and ``lora:`` match a resource by name; ``resource_type:``
+    matches by kind (``checkpoint``, ``lora``, ``embedding``, ``vae``, …), which
+    is the positive counterpart of ``missing:checkpoint`` / ``missing:lora``.
+    """
+    inc = parsed.included_by_type
+    exc = parsed.excluded_by_type
+
+    for term_type, resource_type in (("checkpoint", "checkpoint"), ("lora", "lora")):
+        inc_vals = inc.get(term_type, [])
+        exc_vals = exc.get(term_type)
+        clause = _resource_exists(resource_type, GenerationResource.normalized_name, inc_vals, negate=False)
+        if clause is not None:
+            images_query = images_query.filter(clause)
+        clause = _resource_exists(resource_type, GenerationResource.normalized_name, exc_vals or [], negate=True)
+        if clause is not None:
+            images_query = images_query.filter(clause)
+
+    # By kind: value IS the resource_type ("resource_type:embedding").
+    rt_inc = [str(v).strip().lower() for v in inc.get("resource_type", []) if v and str(v).strip()]
+    if rt_inc:
+        images_query = images_query.filter(
+            ImageModel.id.in_(
+                select(GenerationProcess.image_id)
+                .join(GenerationResource, GenerationResource.process_id == GenerationProcess.id)
+                .where(GenerationResource.resource_type.in_(rt_inc))
+                .correlate(None)
+            )
+        )
+    rt_exc = [str(v).strip().lower() for v in exc.get("resource_type", []) if v and str(v).strip()]
+    if rt_exc:
+        images_query = images_query.filter(
+            ImageModel.id.notin_(
+                select(GenerationProcess.image_id)
+                .join(GenerationResource, GenerationResource.process_id == GenerationProcess.id)
+                .where(GenerationResource.resource_type.in_(rt_exc))
+                .correlate(None)
+            )
+        )
+
+    base_models = inc.get("base_model", [])
+    clause = _base_model_exists(base_models, negate=False)
+    if clause is not None:
+        images_query = images_query.filter(clause)
+    base_models_x = exc.get("base_model", [])
+    clause = _base_model_exists(base_models_x, negate=True)
+    if clause is not None:
+        images_query = images_query.filter(clause)
+
+    prompt_inc = inc.get("prompt", [])
+    clause = _prompt_exists(prompt_inc, negate=False)
+    if clause is not None:
+        images_query = images_query.filter(clause)
+    prompt_exc = exc.get("prompt", [])
+    clause = _prompt_exists(prompt_exc, negate=True)
+    if clause is not None:
+        images_query = images_query.filter(clause)
+
     return images_query
 
 
@@ -418,26 +577,47 @@ def _apply_nsfw_filters(
     parsed: ParsedGalleryFilter,
     query_service: ImageQueryService,
 ) -> list[set[int]]:
-    """Apply NSFW rating / safety class filters, return ID sets to intersect."""
+    """Apply NSFW rating / safety class *hiding*, return ID sets to intersect.
+
+    ``hidden.nsfw`` / ``hidden.nsfw_safety`` name the ratings to REMOVE
+    (the gallery's "hide adult content" visibility control fills these).
+    The ID set returned is therefore the complement within ``images_query``:
+    images that do NOT carry any of the hidden ratings. Both frontends
+    (main.js ``_buildFilterBody``, the lab's NSFW pills) rely on this.
+
+    Gotcha (fixed 2026-12-18): this used to intersect the *matching* IDs,
+    which kept only the hidden ratings — the exact opposite of the request.
+    """
     results: list[set[int]] = []
     nsfw_values = parsed.hidden_by_type.get("nsfw", [])
     nsfw_safety_values = parsed.hidden_by_type.get("nsfw_safety", [])
 
     if nsfw_values:
-        ids = query_service.filter_image_ids_by_nsfw_ratings(
+        hidden_ids = query_service.filter_image_ids_by_nsfw_ratings(
             images_query, nsfw_values
         )
-        if ids is not None:
-            results.append(set(ids))
+        if hidden_ids is not None:
+            results.append(_ids_except(images_query, hidden_ids))
 
     if nsfw_safety_values:
-        ids = query_service.filter_image_ids_by_nsfw_safety_classes(
+        hidden_ids = query_service.filter_image_ids_by_nsfw_safety_classes(
             images_query, nsfw_safety_values
         )
-        if ids is not None:
-            results.append(set(ids))
+        if hidden_ids is not None:
+            results.append(_ids_except(images_query, hidden_ids))
 
     return results
+
+
+def _ids_except(images_query: Query, excluded: list[int] | set[int]) -> set[int]:
+    """IDs within ``images_query`` that are not in ``excluded``."""
+    excluded_set = set(excluded)
+    rows = (
+        images_query.options()
+        .with_entities(ImageModel.id)
+        .all()
+    )
+    return {row[0] for row in rows if row[0] not in excluded_set}
 
 
 def _apply_missing_filters(
@@ -536,7 +716,15 @@ def _build_missing_data_condition(key: str) -> list:
     if key == "no generation info":
         return [or_(Im.generation_software.is_(None), Im.generation_software == "")]
     if key == "no prompt":
-        return [Im.has_generation_prompt == False]  # noqa: E712
+        # has_generation_prompt is True on virtually every row (set at import),
+        # so "missing prompt" is answered from the indexed prompt table instead.
+        has_prompt_sq = (
+            select(GenerationProcess.image_id)
+            .join(GenerationPrompt, GenerationPrompt.process_id == GenerationProcess.id)
+            .where(GenerationPrompt.prompt_role == "positive")
+            .correlate(None)
+        )
+        return [ImageModel.id.notin_(has_prompt_sq)]
     if key == "no a1111 metadata":
         return [Im.has_a1111_metadata == False]  # noqa: E712
     if key == "no a1111 hires upscale":
@@ -630,63 +818,48 @@ def _local_filter_by_missing_source(
 # Model-specific missing filters
 # ---------------------------------------------------------------------------
 
-def _filter_image_ids_by_missing_model(images_query: Query) -> Optional[set[int]]:
-    """Return IDs of images with no ModelObservation of any type."""
-    has_model = (
-        images_query.session.query(ModelObservation.image_id)
+def _image_ids_with_resource_sq(images_query: Query, resource_type: str | None):
+    """Subquery: image IDs (within ``images_query``) that have a resource row.
+
+    ``resource_type=None`` means any type. Reads ``generation_resources``
+    (populated by ``backfill_generation_metadata.py``) rather than the
+    never-populated ``model_observations`` table, so ``missing:lora`` and
+    ``lora:X`` agree on what "has a lora" means. Returns a scalar subquery
+    the caller can use with ``IN`` / ``NOT IN``.
+    """
+    has = (
+        images_query.session.query(GenerationProcess.image_id)
+        .join(GenerationResource, GenerationResource.process_id == GenerationProcess.id)
         .distinct()
-        .subquery()
-        .select()
     )
-    result = (
+    if resource_type is not None:
+        has = has.filter(GenerationResource.resource_type == resource_type)
+    return has.subquery().select()
+
+
+def _ids_without_resource(images_query: Query, resource_type: str | None) -> set[int]:
+    rows = (
         images_query.options()
         .with_entities(ImageModel.id)
-        .filter(ImageModel.id.notin_(has_model))
+        .filter(ImageModel.id.notin_(_image_ids_with_resource_sq(images_query, resource_type)))
         .all()
     )
-    if not result:
-        return set()
-    return {row[0] for row in result}
+    return {row[0] for row in rows}
+
+
+def _filter_image_ids_by_missing_model(images_query: Query) -> Optional[set[int]]:
+    """Return IDs of images with no generation resource of any type."""
+    return _ids_without_resource(images_query, None)
 
 
 def _filter_image_ids_by_missing_checkpoint(images_query: Query) -> Optional[set[int]]:
-    """Return IDs of images with no checkpoint ModelObservation."""
-    has_checkpoint = (
-        images_query.session.query(ModelObservation.image_id)
-        .filter(ModelObservation.resource_type == "Checkpoint")
-        .distinct()
-        .subquery()
-        .select()
-    )
-    result = (
-        images_query.options()
-        .with_entities(ImageModel.id)
-        .filter(ImageModel.id.notin_(has_checkpoint))
-        .all()
-    )
-    if not result:
-        return set()
-    return {row[0] for row in result}
+    """Return IDs of images with no checkpoint resource."""
+    return _ids_without_resource(images_query, "checkpoint")
 
 
 def _filter_image_ids_by_missing_lora(images_query: Query) -> Optional[set[int]]:
-    """Return IDs of images with no lora ModelObservation."""
-    has_lora = (
-        images_query.session.query(ModelObservation.image_id)
-        .filter(ModelObservation.resource_type == "LORA")
-        .distinct()
-        .subquery()
-        .select()
-    )
-    result = (
-        images_query.options()
-        .with_entities(ImageModel.id)
-        .filter(ImageModel.id.notin_(has_lora))
-        .all()
-    )
-    if not result:
-        return set()
-    return {row[0] for row in result}
+    """Return IDs of images with no lora resource."""
+    return _ids_without_resource(images_query, "lora")
 
 
 def _filter_image_ids_by_missing_nsfw(images_query: Query) -> Optional[set[int]]:

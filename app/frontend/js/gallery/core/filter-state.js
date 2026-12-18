@@ -9,6 +9,8 @@
  * @module gallery/core/filter-state
  */
 
+import { parseTerms, serializeTerms } from './filter-catalogue.js';
+
 /**
  * Sort options. `value` maps to the backend ImagePageSpec sort literal.
  * - date_added: id insertion order (library add time)
@@ -53,6 +55,13 @@ export class FilterState {
     this.order = initial.order ?? 'desc';
     /** @type {string} */
     this.grouping = initial.grouping ?? 'variants';
+    /**
+     * Advanced Filters: every server-side term, keyed by term type.
+     * Each entry may hold `include`, `exclude` and/or `missing` value lists.
+     * The toolbar's simple tag/NSFW controls are merged in by the provider.
+     * @type {Object<string, {include?: string[], exclude?: string[], missing?: string[]}>}
+     */
+    this.terms = structuredClone(initial.terms ?? {});
   }
 
   clone() {
@@ -70,6 +79,7 @@ export class FilterState {
       sort: this.sort,
       order: this.order,
       grouping: this.grouping,
+      terms: structuredClone(this.terms),
     };
   }
 
@@ -97,6 +107,8 @@ export class FilterState {
     if (this.sort !== 'date_added') p.set('sort', this.sort);
     if (this.order !== 'desc') p.set('order', this.order);
     if (this.grouping !== 'variants') p.set('group', this.grouping);
+    const terms = serializeTerms(this.terms);
+    if (terms) p.set('af', terms);
     return p;
   }
 
@@ -121,6 +133,7 @@ export class FilterState {
     if (order === 'asc' || order === 'desc') s.order = order;
     const group = params.get('group');
     if (group && GROUPING_MODES.some((m) => m.value === group)) s.grouping = group;
+    s.terms = parseTerms(params.get('af') || '');
     return s;
   }
 

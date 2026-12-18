@@ -397,6 +397,10 @@ class ConceptIndexResponse(BaseModel):
 INCLUDED_TERM_TYPES = frozenset({
     "tag", "artist", "collection", "model", "source", "software", "mimetype", "feature",
     "status",
+    # CivitAI generation attributes — indexed in generation_* tables
+    # (backfill_generation_metadata.py). Compiled to SQL by
+    # gallery_filter_service._apply_generation_attribute_filters.
+    "base_model", "checkpoint", "lora", "resource_type", "prompt",
 })
 EXCLUDED_TERM_TYPES = INCLUDED_TERM_TYPES  # Same types allowed for both directions
 HIDDEN_TERM_TYPES = frozenset({"nsfw", "nsfw_safety"})
@@ -439,7 +443,11 @@ class ParsedGalleryFilter(BaseModel):
     # (source, mimetype, artist, collection, model, software) rather than
     # returning ID sets.
     _RELATIONAL_TYPES: ClassVar[frozenset[str]] = frozenset(
-        {"source", "mimetype", "artist", "collection", "model", "software"}
+        {"source", "mimetype", "artist", "collection", "model", "software",
+         # Generation attributes are compiled onto the query itself (SQL IN
+         # subqueries), so like the types above they need IDs materialized —
+         # otherwise _resolve_filter treats the query as unfiltered.
+         "base_model", "checkpoint", "lora", "resource_type", "prompt"}
     )
 
     def has_relational_filters(self) -> bool:

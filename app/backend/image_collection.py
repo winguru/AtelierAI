@@ -2434,6 +2434,8 @@ class ImageCollection:
                         else None
                     ),
                     library_path=str(self.library_path),
+                    db=self.db,
+                    image_pk=int(db_record.id),
                 )
             except Exception as exc:  # noqa: BLE001 — fail-open
                 import logging

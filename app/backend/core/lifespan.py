@@ -821,6 +821,43 @@ def _ensure_observation_unique_constraint() -> None:
             )
 
 
+def _ensure_generation_metadata_indexes() -> None:
+    """Indexes that serve the CivitAI generation-attribute filters and facets.
+
+    ``base_model:`` / ``checkpoint:`` / ``lora:`` filter terms
+    (gallery_filter_service._apply_generation_attribute_filters) and the
+    facet endpoint group ``generation_resources`` by (resource_type,
+    normalized_name) or lower(base_model_name). The backfill script creates
+    these on the live library; this keeps fresh databases and other
+    checkouts consistent. All are IF NOT EXISTS and take ~1s.
+    """
+    with engine.begin() as connection:
+        for ddl in (
+            (
+                "CREATE INDEX IF NOT EXISTS ix_gen_res_type_name "
+                "ON generation_resources (resource_type, normalized_name)"
+            ),
+            (
+                "CREATE INDEX IF NOT EXISTS ix_gen_res_type_base "
+                "ON generation_resources (resource_type, base_model_name)"
+            ),
+            (
+                "CREATE INDEX IF NOT EXISTS ix_gen_res_base_model "
+                "ON generation_resources (base_model_name)"
+            ),
+            # lower(base_model_name) — matches the case-insensitive base_model filter.
+            (
+                "CREATE INDEX IF NOT EXISTS ix_gen_res_base_model_lower "
+                "ON generation_resources (lower(base_model_name))"
+            ),
+            (
+                "CREATE INDEX IF NOT EXISTS ix_gen_proc_source_img "
+                "ON generation_processes (source_type, image_id)"
+            ),
+        ):
+            connection.execute(text(ddl))
+
+
 def _ensure_search_link_search_id_nullable() -> None:
     """Make civitai_search_image_links.search_id nullable for existing databases.
 
@@ -1084,6 +1121,7 @@ async def lifespan(app: FastAPI):  # noqa: ARG001
     _ensure_file_hash_nonunique()
     _ensure_artist_preference_blocked_column()
     _ensure_search_link_search_id_nullable()
+    _ensure_generation_metadata_indexes()
 
     print("AtelierAI API is ready to go!")
 

@@ -15,6 +15,7 @@ import { debugState } from './core/debug.js';
 import { createGrid } from './components/grid.js';
 import { createSidebar } from './components/sidebar.js';
 import { createFullscreen } from './components/fullscreen.js';
+import { createAdvancedFilters } from './components/advanced-filters.js';
 
 /**
  * @param {{
@@ -381,6 +382,7 @@ export async function createGallery(config) {
   countEl.className = 'gstatus-count';
   const statusEl = document.createElement('span');
   statusEl.className = 'gstatus-msg';
+  let advancedFilters = null;
   mounts.toolbar.replaceChildren(buildToolbar(), buildStatusBar());
 
   function buildToolbar() {
@@ -503,10 +505,20 @@ export async function createGallery(config) {
         order.value = filter.order;
         group.value = filter.grouping;
         nsfw.value = filter.nsfwMax;
+        advancedFilters.refresh();
       });
     });
 
-    bar.append(search, tags, excl, sort, order, group, nsfw, clear);
+    // Advanced Filters dropdown: every server-side filter element, with
+    // counts from POST /api/filters/facets. Writes to filter.terms.
+    const advMount = document.createElement('div');
+    advMount.className = 'gadv-mount';
+    advancedFilters = createAdvancedFilters(advMount, {
+      filter,
+      onChange: () => onFilterChanged(),
+    });
+
+    bar.append(search, advMount, tags, excl, sort, order, group, nsfw, clear);
     return bar;
   }
 
@@ -569,5 +581,6 @@ export async function createGallery(config) {
     sidebar,
     fullscreen,
     refresh: () => onFilterChanged(false),
+    advancedFilters,
   };
 }

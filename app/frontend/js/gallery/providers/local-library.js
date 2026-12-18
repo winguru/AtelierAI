@@ -11,6 +11,7 @@
  */
 
 import { normalizeItem, detectType } from '../core/model.js';
+import { compileTerms } from '../core/filter-catalogue.js';
 
 /**
  * Map an /api/query display item (or its variant sub-dict) to a
@@ -137,13 +138,24 @@ export function createLocalLibraryProvider(options = {}) {
 
     // GalleryFilter body: nested dicts keyed by term type
     // (filter.included.tag = [...]), NOT flat term strings.
+    //
+    // Advanced Filters (`f.terms`, every server-side term type) is compiled
+    // first; the toolbar's simple tag / NSFW controls are layered on top.
+    const extra = {};
+    if ((f.includedTags || []).length) extra.tag = { include: [...f.includedTags] };
+    if ((f.excludedTags || []).length) {
+      extra.tag = { ...(extra.tag || {}), exclude: [...f.excludedTags] };
+    }
+    if (hiddenNsfw.length) extra.nsfw = { hidden: hiddenNsfw };
+    const compiled = compileTerms(f.terms, extra);
+
     const body = {
       search: f.search || undefined,
       filter: {
-        included: {},
-        excluded: {},
-        hidden: {},
-        missing: [],
+        included: compiled.included,
+        excluded: compiled.excluded,
+        hidden: compiled.hidden,
+        missing: compiled.missing,
       },
       images: {
         limit: req.limit || pageSize,
@@ -156,9 +168,6 @@ export function createLocalLibraryProvider(options = {}) {
         group_variants: (f.grouping !== 'none'),
       },
     };
-    if ((f.includedTags || []).length) body.filter.included.tag = [...f.includedTags];
-    if ((f.excludedTags || []).length) body.filter.excluded.tag = [...f.excludedTags];
-    if (hiddenNsfw.length) body.filter.hidden.nsfw = hiddenNsfw;
 
     const resp = await doFetch('/api/query', {
       method: 'POST',

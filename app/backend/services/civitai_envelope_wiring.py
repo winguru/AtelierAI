@@ -141,6 +141,8 @@ def enrich_image_envelopes(
     post_id: int | None = None,
     library_path: str = "image_library",
     service: EnvelopeService | None = None,
+    db: Any = None,
+    image_pk: int | None = None,
 ) -> bool:
     """Upsert the four evidence endpoints into an image's sidecar.
 
@@ -150,6 +152,11 @@ def enrich_image_envelopes(
 
     ``file_path`` is the ImageModel.file_path (library-relative). Returns
     True when the section was written or verified.
+
+    When ``db`` and ``image_pk`` (the ImageModel primary key) are given, the
+    normalized ``generation_*`` rows are refreshed in the caller's session so
+    the image is immediately filterable by base model / checkpoint / lora /
+    prompt. The caller owns the transaction — nothing is committed here.
     """
     try:
         sidecar = Path(library_path) / str(file_path)
@@ -175,6 +182,15 @@ def enrich_image_envelopes(
             svc.upsert_envelope(
                 sidecar, int(image_id), endpoint, payload, post_id=post_id
             )
+
+        # Keep the server-side attribute index in step with the envelope.
+        # Runs in the caller's transaction (import path commits later).
+        if db is not None and image_pk is not None:
+            from services.generation_metadata_index import (
+                sync_image_generation_rows,
+            )
+
+            sync_image_generation_rows(db, int(image_pk), sidecar, commit=False)
         return True
     except Exception as exc:  # noqa: BLE001 — fail-open (design §6)
         logger.warning(

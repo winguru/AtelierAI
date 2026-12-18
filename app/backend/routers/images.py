@@ -1000,6 +1000,99 @@ def get_filter_options(
     return _impl(request=request, response=response, db=db)
 
 
+@router.post("/filters/facets", response_model=dict)
+def get_filter_facets(
+    payload: dict,
+    db: Session = Depends(get_db),
+):
+    """Faceted value counts for attribute filters (POST /api/filters/facets).
+
+    Body::
+
+        {
+          "attributes": ["base_model", "checkpoint"],   # omit = all
+          "q": "ill",                                   # optional narrowing
+          "filter": {"included": {...}, "excluded": {...},
+                     "hidden": {...}, "missing": [...]},  # same shape as /api/query
+          "limit": 200
+        }
+
+    Returns ``{attribute: [{"value", "count"}, ...]}``. Counts honour every
+    other active term but ignore the facet's own attribute, so choosing a
+    value does not zero out its siblings. Counting is done entirely in the
+    database over the normalized generation tables — nothing is sampled
+    from loaded tiles.
+
+    ``filter`` uses the /api/query AND-of-ORs shape (``str | [str] |
+    [[str]]``); every leaf value is flattened into one term per type, which
+    matches how ``/api/query`` itself compiles the filter (values within a
+    type are OR-ed).
+    """
+    import main as _main_mod  # noqa: PLC0415
+    from services.gallery_facets import FACET_ATTRIBUTES, facet_values  # noqa: PLC0415
+    from services.gallery_filter_service import parse_gallery_filter  # noqa: PLC0415
+
+    def _leaves(value: Any) -> list[str]:
+        """Flatten str | [str] | [[str]] into a list of strings."""
+        if value is None:
+            return []
+        if isinstance(value, str):
+            return [value] if value.strip() else []
+        out: list[str] = []
+        for item in value if isinstance(value, list) else [value]:
+            out.extend(_leaves(item))
+        return out
+
+    def _terms(section: Any) -> list[str]:
+        """{type: value-or-list} → ['type:value', ...]."""
+        if not isinstance(section, dict):
+            return []
+        return [f"{term_type}:{leaf}" for term_type, v in section.items() for leaf in _leaves(v)]
+
+    raw_filter = payload.get("filter") if isinstance(payload, dict) else None
+    raw_filter = raw_filter if isinstance(raw_filter, dict) else {}
+    parsed = parse_gallery_filter(
+        included=_terms(raw_filter.get("included")),
+        excluded=_terms(raw_filter.get("excluded")),
+        hidden=_terms(raw_filter.get("hidden")),
+        missing=_leaves(raw_filter.get("missing")),
+    )
+
+    raw_attrs = payload.get("attributes") if isinstance(payload, dict) else None
+    wanted = [a for a in _leaves(raw_attrs) if a] or list(FACET_ATTRIBUTES)
+    q = payload.get("q") if isinstance(payload, dict) else None
+    # Per-attribute narrowing: {"lora": "nova"} narrows only the lora facet.
+    # Lets the UI fetch all facets in one request while typing in one box.
+    per_attr_raw = payload.get("perAttributeQ") if isinstance(payload, dict) else None
+    per_attr_q = {
+        str(k): str(v).strip()
+        for k, v in (per_attr_raw.items() if isinstance(per_attr_raw, dict) else [])
+        if str(v).strip()
+    }
+    limit_raw = payload.get("limit", 200) if isinstance(payload, dict) else 200
+    try:
+        limit = max(1, min(int(limit_raw), 1000))
+    except (TypeError, ValueError):
+        limit = 200
+
+    out: dict[str, list[dict[str, Any]]] = {}
+    for attribute in wanted:
+        attr_q = per_attr_q.get(attribute, q)
+        try:
+            out[attribute] = facet_values(
+                db,
+                attribute,
+                parsed,
+                _main_mod.image_query_service,
+                active_image_filter=_main_mod._active_image_filter,
+                q=str(attr_q).strip() if attr_q else None,
+                limit=limit,
+            )
+        except KeyError:
+            pass
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Variant groups
 # ---------------------------------------------------------------------------

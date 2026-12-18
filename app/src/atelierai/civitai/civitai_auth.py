@@ -526,6 +526,7 @@ class CivitaiAuthenticator:
         print(f"🔍 Found {len(cookies)} cookies total")
 
         preferred_cookie_names = {
+            "__Host-civ-token",
             "__Secure-civ-token",
             "__Secure-civitai-token",
             "__Secure-next-auth.session-token",
@@ -578,6 +579,7 @@ class CivitaiAuthenticator:
 
         print("❌ No valid CivitAI session cookie found.")
         print("   Expected one of:")
+        print("   - __Host-civ-token")
         print("   - __Secure-civ-token")
         print("   - __Secure-civitai-token")
         print("   - __Secure-next-auth.session-token")
@@ -933,7 +935,7 @@ def _prompt_for_manual_token() -> str | None:
     print("Manual token fallback")
     print(f"- In normal Chrome, sign in to {_CIVITAI_BASE_DOMAIN}")
     print(f"- Open DevTools -> Application -> Cookies -> {_CIVITAI_WEB_BASE}")
-    print("- Copy the value of '__Secure-civ-token' (or '__Secure-civitai-token')")
+    print("- Copy the value of '__Host-civ-token' (or legacy '__Secure-civ-token' / '__Secure-civitai-token')")
     print("- Paste it here (visible input); press Enter")
     print("- Press Enter on an empty line to cancel")
     print()
@@ -1003,12 +1005,62 @@ def _read_token_from_clipboard() -> str | None:
     return _normalize_token(result.stdout)
 
 
+def _decode_jwt_exp(token: str) -> int | None:
+    """Best-effort decode of a JWT's ``exp`` claim (no signature check).
+
+    Returns None for non-JWT tokens (JWE 5-segment), undecodable payloads,
+    or a missing/invalid ``exp``.  Used only for diagnostics — never for
+    auth decisions.
+    """
+    import base64
+
+    try:
+        parts = token.split(".")
+        if len(parts) != 3:  # JWTs have 3 segments; JWEs have 5.
+            return None
+        seg = parts[1]
+        seg += "=" * (-len(seg) % 4)  # re-pad base64url
+        payload = json.loads(base64.urlsafe_b64decode(seg))
+        exp = payload.get("exp")
+        return int(exp) if isinstance(exp, (int, float)) else None
+    except Exception:  # noqa: BLE001 — best-effort diagnostics only
+        return None
+
+
+def _describe_token_age(token: str) -> str:
+    """Human-readable summary of a token's decoded expiry vs. now."""
+    import time as _time
+
+    exp = _decode_jwt_exp(token)
+    if exp is None:
+        return ""
+    remaining = exp - int(_time.time())
+    if remaining > 0:
+        days = remaining // 86400
+        return f"Token expires in {days} day(s) ({_ts_to_utc(exp)})."
+    days = -remaining // 86400
+    return f"Token EXPIRED {-remaining // 3600}h ago (on {_ts_to_utc(exp)}; ~{days} day(s) ago)."
+
+
+def _ts_to_utc(ts: int) -> str:
+    """Format a unix timestamp as a UTC date string for diagnostics."""
+    import datetime as _dt
+
+    return _dt.datetime.fromtimestamp(ts, tz=_dt.timezone.utc).strftime("%Y-%m-%d")
+
+
 def _validate_token_with_civitai(token: str) -> tuple[bool, bool, str]:
     """Validate a token against a CivitAI endpoint that requires authentication.
 
     Uses ``collection.getAllUser`` (with ``authed: true``) which is a
     protected tRPC procedure — it returns HTTP 401 for invalid or expired
     session cookies, making it a reliable auth check.
+
+    The 401 response MESSAGE flavor ("Please use the public API instead…"
+    vs bare "UNAUTHORIZED") depends only on whether a browser-like
+    ``Referer`` header was sent — it says nothing about token validity.
+    Only the exact cookie name ``__Host-civ-token`` authenticates
+    (verified 2026-12-15 via live-session cookie-swap experiments).
 
     Returns:
         (is_valid, is_definitive_failure, message)
@@ -1028,8 +1080,11 @@ def _validate_token_with_civitai(token: str) -> tuple[bool, bool, str]:
         ),
         "Referer": f"{_CIVITAI_WEB_BASE}/",
         # Send all known names: CivitAI renamed the cookie from
-        # ``__Secure-civitai-token`` to ``__Secure-civ-token`` in mid-2026.
+        # ``__Secure-civitai-token`` to ``__Secure-civ-token`` in mid-2026,
+        # then to ``__Host-civ-token`` in late 2026. Legacy names kept as
+        # fallbacks for older sessions.
         "Cookie": (
+            f"__Host-civ-token={token}; "
             f"__Secure-civ-token={token}; "
             f"__Secure-civitai-token={token}; "
             f"__Secure-next-auth.session-token={token}"
@@ -1054,16 +1109,27 @@ def _validate_token_with_civitai(token: str) -> tuple[bool, bool, str]:
         )
 
     if response.status_code in (401, 403):
+        body_snippet = (response.text or "")[:500]
         _record_auth_validation(
-            response=response.text[:500],
+            response=body_snippet,
             status_code=response.status_code,
             error=f"HTTP {response.status_code}",
         )
+        # 401 here means the token value itself was rejected. The response
+        # message flavor ("Please use the public API instead" vs bare
+        # "UNAUTHORIZED") depends only on whether a browser-like Referer
+        # header was sent — it says nothing about token validity. Decode
+        # the JWT exp claim to distinguish expired from wrong-token.
+        age_hint = _describe_token_age(token)
         return (
             False,
             True,
             f"Token rejected by CivitAI (HTTP {response.status_code}). "
-            "Your session cookie has expired.",
+            + (f"{age_hint} " if age_hint else "")
+            + "The token value is invalid or its session has expired. "
+            "Copy the CURRENT ``__Host-civ-token`` value from DevTools "
+            "(NOT the old ``__Secure-civ-token`` one — both may exist in "
+            "your cookie jar), or complete a fresh sign-in first.",
         )
 
     if response.status_code == 429:

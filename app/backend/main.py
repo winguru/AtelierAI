@@ -21765,9 +21765,10 @@ def civitai_auth_status():
 def civitai_auth_save_cookie(payload: CivitaiCookieRequest):
     """Accept a manually-pasted CivitAI session cookie.
 
-    The caller supplies just the ``__Secure-civ-token`` value (the long
-    JWT-like string starting with ``eyJ``).  The endpoint validates it against
-    CivitAI before persisting.
+    The caller supplies just the ``__Host-civ-token`` value (the long
+    JWT-like string starting with ``eyJ``; legacy ``__Secure-civ-token`` /
+    ``__Secure-civitai-token`` values are also accepted).  The endpoint
+    validates it against CivitAI before persisting.
     """
     try:
         from atelierai.civitai.civitai_auth import (

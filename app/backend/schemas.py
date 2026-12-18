@@ -67,8 +67,9 @@ class CivitaiCookieRequest(BaseModel):
         ...,
         min_length=100,
         description=(
-            "The __Secure-civ-token (or legacy __Secure-civitai-token) "
-            "cookie value (JWT-like string starting with eyJ)."
+            "The __Host-civ-token (or legacy __Secure-civ-token / "
+            "__Secure-civitai-token) cookie value (JWT-like string starting "
+            "with eyJ)."
         ),
     )
 

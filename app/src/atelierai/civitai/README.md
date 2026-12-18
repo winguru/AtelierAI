@@ -87,7 +87,7 @@ Low-level HTTP transport with:
 - **Request classification** — `_classify_request()` categorizes URLs as `TRPC`, `CDN_DOWNLOAD`, or `UNKNOWN`
 
 ```python
-client = CivitaiHttpClient(headers_factory=lambda: {"Cookie": f"__Secure-civitai-token={token}"})
+client = CivitaiHttpClient(headers_factory=lambda: {"Cookie": f"__Host-civ-token={token}"})
 
 # Blocking request (enqueued to FIFO, processed by daemon thread)
 response = client.request("GET", url, headers=headers)

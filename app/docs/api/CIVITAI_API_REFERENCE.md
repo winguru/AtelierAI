@@ -76,7 +76,11 @@ This document documents all known CivitAI API endpoints, request formats, and re
 
 ### Session Cookie
 
-**Cookie Name:** `__Secure-civitai-token` ⚠️ IMPORTANT
+**Cookie Name:** `__Host-civ-token` ⚠️ IMPORTANT
+
+CivitAI has renamed the session cookie twice: `__Secure-civitai-token` (pre-mid-2026) → `__Secure-civ-token` (mid-2026) → `__Host-civ-token` (late 2026). AtelierAI sends all known names so whichever the server honors authenticates us.
+
+A `__Host-civ-device` cookie also appears alongside it (likely fingerprinting for CDN activity); it is not needed for API auth.
 
 **Incorrect:** `__Secure-next-auth.session-token` (don't use this!)
 
@@ -86,7 +90,7 @@ This document documents all known CivitAI API endpoints, request formats, and re
 
 **Example:**
 ```http
-Cookie: __Secure-civitai-token=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ...<very long string>...3g.5HqX8FQyS6hYw
+Cookie: __Host-civ-token=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ...<very long string>...3g.5HqX8FQyS6hYw
 ```
 
 ### Headers Required
@@ -94,19 +98,19 @@ Cookie: __Secure-civitai-token=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ...<very 
 ```python
 headers = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36",
-    "Cookie": f"__Secure-civitai-token={your_token}",
+    "Cookie": f"__Host-civ-token={your_token}",
     "Referer": "https://civitai.com/"
 }
 ```
 
 ### Search Bearer Token
 
-The hosted search service at `search-new.civitai.com` uses a separate bearer token rather than the raw `__Secure-civitai-token` cookie.
+The hosted search service at `search-new.civitai.com` uses a separate bearer token rather than the raw `__Host-civ-token` cookie.
 
 **Observed token bridge endpoint:** `signals.getToken`
 
 **Observed behavior:**
-- A logged-in browser session can call `https://civitai.com/api/trpc/signals.getToken` with the normal `__Secure-civitai-token` cookie.
+- A logged-in browser session can call `https://civitai.com/api/trpc/signals.getToken` with the normal `__Host-civ-token` cookie.
 - The request payload observed so far is `{"json":{"authed":true}}`.
 - This endpoint appears to return the bearer token later sent as `Authorization: Bearer <token>` to `https://search-new.civitai.com/multi-search`.
 - This relationship is inferred from captured request flow and should be treated as reverse-engineered, not officially documented.
@@ -115,7 +119,7 @@ The hosted search service at `search-new.civitai.com` uses a separate bearer tok
 ```http
 GET /api/trpc/signals.getToken?input=%7B%22json%22%3A%7B%22authed%22%3Atrue%7D%7D HTTP/1.1
 Host: civitai.com
-Cookie: __Secure-civitai-token=<redacted>
+Cookie: __Host-civ-token=<redacted>
 Referer: https://civitai.com/
 X-Client: web
 ```
@@ -292,7 +296,7 @@ Submit one or more Meilisearch-style search queries in a single request. This en
 
 **Authentication:**
 - Requires `Authorization: Bearer <token>`
-- This is distinct from the `__Secure-civitai-token` cookie used by the tRPC endpoints
+- This is distinct from the `__Host-civ-token` cookie used by the tRPC endpoints
 - The bearer token appears to be minted or returned by `https://civitai.com/api/trpc/signals.getToken` for an already-authenticated browser session
 
 #### `signals.getToken`
@@ -304,7 +308,7 @@ Return or mint the bearer token used by the hosted search service.
 **Method:** `GET`
 
 **Authentication:**
-- Requires the normal CivitAI session cookie: `__Secure-civitai-token=<token>`
+- Requires the normal CivitAI session cookie: `__Host-civ-token=<token>`
 - No bearer token is sent to this endpoint in the observed request
 
 **Observed query string:**
@@ -1531,7 +1535,7 @@ class CivitaiAPI:
 
         headers = {
             "User-Agent": "Mozilla/5.0...",
-            "Cookie": f"__Secure-civitai-token={self.session_token}",
+            "Cookie": f"__Host-civ-token={self.session_token}",
             "Referer": "https://civitai.com/"
         }
 

@@ -15,14 +15,14 @@ Since you're in a Docker container and need to authenticate with a specific Goog
 1. Right-click anywhere on the page and select **Inspect** (or press F12)
 2. Go to the **Application** tab
 3. On the left sidebar, expand **Cookies** and click **https://civitai.com**
-4. Look for the cookie named `__Secure-civitai-token` (NOT `__Secure-next-auth.session-token`)
+4. Look for the cookie named `__Host-civ-token` (NOT `__Secure-next-auth.session-token`; legacy `__Secure-civ-token`/`__Secure-civitai-token` also work)
 5. Copy the **Value** (it's a long string starting with `eyJ...`)
 
 ### For Firefox:
 1. Press F12 to open Developer Tools
 2. Go to the **Storage** tab
 3. Expand **Cookies** and click **https://civitai.com**
-4. Find `__Secure-civitai-token`
+4. Find `__Host-civ-token` (or legacy `__Secure-civ-token` / `__Secure-civitai-token`)
 5. Copy the **Value**
 
 ## Step 3: Save Your Token
@@ -64,7 +64,7 @@ You should now see:
 - If you change your password, the token will become invalid
 - Keep the token secure - it gives full access to your CivitAI account
 - Don't commit `.civitai_session` to version control
-- Use the `__Secure-civitai-token` cookie, NOT `__Secure-next-auth.session-token`
+- Use the `__Host-civ-token` cookie, NOT `__Secure-next-auth.session-token`
 
 ## Alternative: Automatic Authentication
 

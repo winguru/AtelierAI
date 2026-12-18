@@ -17,7 +17,7 @@ You manually extract the session cookie from your browser and store it in `.civi
 1. Log into civitai.com in your browser
 2. Open Developer Tools (F12)
 3. Go to Application → Cookies → https://civitai.com
-4. Find `__Secure-civitai-token` (NOT `__Secure-next-auth.session-token`)
+4. Find `__Host-civ-token` (NOT `__Secure-next-auth.session-token`; legacy `__Secure-civ-token` / `__Secure-civitai-token` also work)
 5. Copy the value and save it to `.civitai_session`.
 
 ### Pros

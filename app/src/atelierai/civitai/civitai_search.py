@@ -625,9 +625,14 @@ class CivitaiSearchClient:
         }
         cookie = self._session_cookie
         if cookie:
-            # The site's session cookie is __Secure-civ-token (JWT); older
-            # fallbacks kept civitai_session_token. Send the current name.
-            headers["Cookie"] = f"__Secure-civ-token={cookie}"
+            # The site's session cookie is __Host-civ-token (JWT) since late
+            # 2026; older names kept as fallbacks. Send all known names so
+            # whichever the server currently honors authenticates us.
+            headers["Cookie"] = (
+                f"__Host-civ-token={cookie}; "
+                f"__Secure-civ-token={cookie}; "
+                f"__Secure-civitai-token={cookie}"
+            )
 
         try:
             resp = requests.get(url, headers=headers, timeout=self._timeout)

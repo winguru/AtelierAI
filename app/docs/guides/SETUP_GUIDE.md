@@ -8,7 +8,7 @@ This scraper allows you to fetch images from your CivitAI collections, including
 
 ## ⚠️ IMPORTANT: Cookie Name
 
-The scraper uses the cookie `__Secure-civitai-token`, NOT `__Secure-next-auth.session-token`.
+The scraper uses the cookie `__Host-civ-token`, NOT `__Secure-next-auth.session-token`. (Legacy `__Secure-civ-token` / `__Secure-civitai-token` values also work.)
 
 ## 🔑 Setup Instructions
 
@@ -18,7 +18,7 @@ The scraper uses the cookie `__Secure-civitai-token`, NOT `__Secure-next-auth.se
 2. **Sign in** with your CivitAI account
 3. **Open Developer Tools** (F12)
 4. **Go to Application tab** > **Cookies** > **https://civitai.red** (or **https://civitai.com**)
-5. **Find the cookie** named `__Secure-civitai-token`
+5. **Find the cookie** named `__Host-civ-token` (or legacy `__Secure-civ-token` / `__Secure-civitai-token`)
 6. **Copy the Value** (it's a long string starting with `eyJ...`)
 
 ### Step 2: Save the Token
@@ -160,7 +160,7 @@ Each scraped image includes:
 ### "0 items found"
 
 **Possible causes:**
-- Wrong cookie name (must be `__Secure-civitai-token`)
+- Wrong cookie name (must be `__Host-civ-token` or a legacy equivalent)
 - Collection is empty
 - Token expired (session tokens last ~30 days)
 
@@ -202,6 +202,6 @@ python setup_session_token.py
 If you encounter issues:
 
 1. Check your token is from the correct account
-2. Verify the cookie name is `__Secure-civitai-token`
+2. Verify the cookie name is `__Host-civ-token`
 3. Run `test_private_access.py` to diagnose issues
 4. Ensure the collection exists and you have access to it

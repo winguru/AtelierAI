@@ -4,11 +4,19 @@ meta:
   base_url: https://civitai.com/api/trpc
   auth:
     - type: session_cookie
-      name: __Secure-civitai-token
-      description: Primary authenticated browser session cookie.
+      name: __Host-civ-token
+      description: Primary authenticated browser session cookie (renamed from __Secure-civ-token in late 2026).
+      legacy_names:
+        - __Secure-civ-token
+        - __Secure-civitai-token
     - type: optional_cookie
       name: cf_clearance
       description: Sometimes required depending on Cloudflare challenge state.
+    - type: optional_cookie
+      name: __Host-civ-device
+      description: >-
+        Device/CDN cookie observed alongside the session token in late 2026;
+        likely fingerprinting for CDN activity. Not required for API auth.
     - type: derived_bearer_token
       name: search_service_bearer
       description: Search bearer token appears to be returned by signals.getToken and then used against search-new.civitai.com.

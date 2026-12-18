@@ -9,7 +9,7 @@ meta:
       description: Required for authenticated search requests.
       acquisition:
         source_endpoint: https://civitai.com/api/trpc/signals.getToken
-        source_auth: __Secure-civitai-token session cookie
+        source_auth: __Host-civ-token session cookie
         observed_input:
           json:
             authed: true

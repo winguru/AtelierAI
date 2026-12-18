@@ -167,7 +167,8 @@ class CivitaiAPI:
         requests without requiring a server restart.
 
         Args:
-            new_cookie: The new __Secure-civ-token (or legacy __Secure-civitai-token) value.
+            new_cookie: The new __Host-civ-token (or legacy
+            __Secure-civ-token / __Secure-civitai-token) value.
         """
         if not new_cookie or len(new_cookie) < 100:
             raise ValueError("Session cookie appears too short to be valid.")
@@ -250,12 +251,14 @@ class CivitaiAPI:
 
         Sends all known session-cookie names because CivitAI has changed
         naming across different flows.  The current name is
-        ``__Secure-civ-token`` (renamed from ``__Secure-civitai-token``
-        in mid-2026); the legacy names are kept as fallbacks.
+        ``__Host-civ-token`` (renamed from ``__Secure-civ-token`` in
+        late 2026, itself renamed from ``__Secure-civitai-token`` in
+        mid-2026); the legacy names are kept as fallbacks.
         """
         return {
             "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36",
             "Cookie": (
+                f"__Host-civ-token={self.session_cookie}; "
                 f"__Secure-civ-token={self.session_cookie}; "
                 f"__Secure-civitai-token={self.session_cookie}; "
                 f"__Secure-next-auth.session-token={self.session_cookie}"

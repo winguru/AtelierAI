@@ -3,8 +3,10 @@
 ## ✅ Correct Cookie Name
 
 ```
-__Secure-civitai-token
+__Host-civ-token
 ```
+
+Legacy names whose values also work: `__Secure-civ-token`, `__Secure-civitai-token`.
 
 ## ❌ Wrong Cookie Name (DON'T USE)
 
@@ -113,7 +115,7 @@ Application tab > Cookies > https://civitai.com
 
 ### Step 3: Find the Cookie
 ```
-Look for: __Secure-civitai-token
+Look for: __Host-civ-token (or legacy __Secure-civ-token / __Secure-civitai-token)
 ```
 
 ### Step 4: Copy the Value
@@ -128,7 +130,7 @@ Value starts with: eyJhbGci...
 
 ```python
 headers = {
-    "Cookie": f"__Secure-civitai-token={your_token}",
+    "Cookie": f"__Host-civ-token={your_token}",
     # ... other headers
 }
 ```
@@ -137,7 +139,7 @@ headers = {
 
 ## If You See 0 Items
 
-1. Check cookie name is `__Secure-civitai-token`
+1. Check cookie name is `__Host-civ-token` (or a legacy name — the server accepts the token value regardless)
 2. Verify token was copied completely (no truncation)
 3. Ensure token is from the correct CivitAI account
 4. Token might be expired (get a fresh one)
@@ -160,4 +162,4 @@ Expected output:
 ## Remember
 - **Postman works** because it picks the right cookie automatically
 - **Python needs the exact cookie name**
-- **Both cookies exist** in your browser, but the API uses `__Secure-civitai-token`
+- **Both cookies exist** in your browser, but the API uses `__Host-civ-token`

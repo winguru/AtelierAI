@@ -160,25 +160,44 @@ class CivitaiPrivateScraper:
         if debug:
             print(f"  DEBUG: Request URL: {self.api.base_url}/{endpoint}")
 
-        # Handle CivitAI's column-oriented flat-array serialization format
-        # (image.getInfinite as of mid-2026). _make_raw_request unwraps the
-        # tRPC envelope, so the stringified flat array is returned directly.
-        flat_array_response = (
-            {"result": {"data": data}} if isinstance(data, str) else data
-        )
-        deserialized = self.api._deserialize_trpc_flat_array(flat_array_response)
-        if deserialized is not None:
-            self.api._record_to_db_cache(endpoint, payload_data, deserialized, 200)
-            return deserialized, deserialized.get("nextCursor")
+        # Unwrap the tRPC envelope exactly as CivitaiAPI._make_request does.
+        # Observed 2026-12-15: ``image.getInfinite`` collection pages return
+        # the standard superjson object shape — the page (``items`` /
+        # ``nextCursor``) lives at ``result.data.json``. The earlier
+        # assumption that _make_raw_request already unwrapped the envelope
+        # was wrong; reading ``data.get("nextCursor")`` at the top level
+        # always returned None, so pagination stopped after page 1
+        # (symptom: sync lab showed only 100 items for collections with
+        # many more).
+        if isinstance(data, str):
+            # Some transports return the stringified flat array unwrapped.
+            data = {"result": {"data": data}}
+        if isinstance(data, dict):
+            result_wrapper = data.get("result")
+            if isinstance(result_wrapper, dict):
+                result_data = result_wrapper.get("data")
+                if isinstance(result_data, dict) and "json" in result_data:
+                    # Standard superjson object shape → page dict.
+                    data = result_data["json"]
+                elif isinstance(result_data, str):
+                    # Column-oriented flat-array serialization (mid-2026
+                    # format): result.data is a stringified JSON flat array.
+                    deserialized = self.api._deserialize_trpc_flat_array(data)
+                    if deserialized is not None:
+                        self.api._record_to_db_cache(
+                            endpoint, payload_data, deserialized, 200
+                        )
+                        return deserialized, deserialized.get("nextCursor")
+                    data = result_data
+                # else: keep data as-is (already unwrapped or unknown shape).
 
         if not isinstance(data, dict):
             self.api._record_to_db_cache(endpoint, payload_data, data, 200)
             return None, None
 
-        # Legacy dict-shaped responses are cached identically so both
-        # serialization formats replay from the cache.
+        # ``data`` is now the page dict (``items``/``nextCursor`` at top
+        # level). Cache it so re-syncs replay from the DB cache.
         self.api._record_to_db_cache(endpoint, payload_data, data, 200)
-        # Legacy responses are also unwrapped by _make_raw_request.
         next_cursor = data.get("nextCursor")
         return data, next_cursor
 

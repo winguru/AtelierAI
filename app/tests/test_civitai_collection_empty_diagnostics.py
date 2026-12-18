@@ -147,14 +147,16 @@ def test_collection_request_decodes_unwrapped_flat_array():
         base_url="https://civitai.red/api/trpc",
         _make_raw_request=lambda *_args, **_kwargs: json.dumps(flat_array),
         _deserialize_trpc_flat_array=lambda response: (
-            CivitaiAPI._deserialize_trpc_flat_array(None, response)
+            CivitaiAPI._deserialize_trpc_flat_array(response)
         ),
         _build_trpc_payload=lambda payload: json.dumps({"json": payload}),
+        get_cached_or_fetch=lambda *_a, **_k: None,
+        _record_to_db_cache=lambda *_a, **_k: None,
     )
     scraper = object.__new__(CivitaiPrivateScraper)
     scraper.api = api
 
-    data, next_cursor = scraper._make_collection_request(17582649, None, False)
+    data, next_cursor = scraper._make_collection_request(17582649, None, False, use_cache=False)
 
     assert data == {
         "items": [{"id": 12345, "name": "Example image"}],
@@ -179,14 +181,16 @@ def test_collection_request_decodes_referenced_metadata_flat_array():
             "result": {"data": json.dumps(flat_array)}
         },
         _deserialize_trpc_flat_array=lambda response: (
-            CivitaiAPI._deserialize_trpc_flat_array(None, response)
+            CivitaiAPI._deserialize_trpc_flat_array(response)
         ),
         _build_trpc_payload=lambda payload: json.dumps({"json": payload}),
+        get_cached_or_fetch=lambda *_a, **_k: None,
+        _record_to_db_cache=lambda *_a, **_k: None,
     )
     scraper = object.__new__(CivitaiPrivateScraper)
     scraper.api = api
 
-    data, next_cursor = scraper._make_collection_request(17582649, None, False)
+    data, next_cursor = scraper._make_collection_request(17582649, None, False, use_cache=False)
 
     assert data == {
         "items": [{"id": 139377972, "name": "Current format image"}],
@@ -212,7 +216,7 @@ def test_flat_array_deserializer_unwraps_date_tuples():
         ["Date", "2026-03-04T03:33:10.127Z"],
         ["Date", "2026-03-20T12:00:00.000Z"],
     ]
-    result = CivitaiAPI._deserialize_trpc_flat_array(None, {
+    result = CivitaiAPI._deserialize_trpc_flat_array({
         "result": {"data": json.dumps(flat_array)}
     })
 
@@ -232,7 +236,7 @@ def test_flat_array_deserializer_leaves_ordinary_lists_untouched():
         42,
         ["general", "character"],
     ]
-    result = CivitaiAPI._deserialize_trpc_flat_array(None, {
+    result = CivitaiAPI._deserialize_trpc_flat_array({
         "result": {"data": json.dumps(flat_array)}
     })
 
@@ -255,14 +259,16 @@ def test_scraper_collection_items_dates_are_strings():
         base_url="https://civitai.red/api/trpc",
         _make_raw_request=lambda *_args, **_kwargs: json.dumps(flat_array),
         _deserialize_trpc_flat_array=lambda response: (
-            CivitaiAPI._deserialize_trpc_flat_array(None, response)
+            CivitaiAPI._deserialize_trpc_flat_array(response)
         ),
         _build_trpc_payload=lambda payload: json.dumps({"json": payload}),
+        get_cached_or_fetch=lambda *_a, **_k: None,
+        _record_to_db_cache=lambda *_a, **_k: None,
     )
     scraper = object.__new__(CivitaiPrivateScraper)
     scraper.api = api
 
-    data, next_cursor = scraper._make_collection_request(17582649, None, False)
+    data, next_cursor = scraper._make_collection_request(17582649, None, False, use_cache=False)
 
     assert data["items"][0]["publishedAt"] == "2026-09-01T10:00:00.000Z"
     # nextCursor of -1 signals "no more pages" and maps to None.

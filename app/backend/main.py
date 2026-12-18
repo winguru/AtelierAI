@@ -2689,6 +2689,104 @@ def _extract_civitai_uuid_from_url_hash(url_hash: Optional[str]) -> Optional[str
     return text_hash if len(text_hash) > 8 else None
 
 
+# Bare CivitAI UUID: 8-4-4-4-12 hex (CivitAI does not follow RFC 4122, so
+# the last segment may have any hex digit in position 3).
+_BARE_CIVITAI_UUID_RE = re.compile(
+    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+)
+
+
+def _extract_bare_civitai_uuid(value: Optional[str]) -> Optional[str]:
+    """Extract a bare UUID from a value that may be a bare UUID, a URL hash,
+    or a full CDN URL (legacy rows stored full URLs)."""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    if "/" not in text:
+        return text or None
+    match = _BARE_CIVITAI_UUID_RE.search(text)
+    return match.group(0) if match else None
+
+
+def _lookup_local_civitai_uuid(image_id: int) -> Optional[str]:
+    """Recover the CivitAI media UUID for an image from local sources.
+
+    As of 2026-11-16 CivitAI's ``image.get`` tRPC endpoint returns
+    ``url: null`` (the field is scrubbed from the response), so the import
+    pipeline can no longer derive the CDN URL/hash from the API alone.
+    The UUID is still available locally from:
+
+    1. ``CivitaiSearchImage.uuid`` — populated by Search Lab staging
+       (Meilisearch hits carry the bare UUID) and preserve flows.
+    2. The preserved-media sidecar (``civitai_search_media/<id>/media.json``)
+       whose ``source_url`` embeds the UUID.
+
+    Best-effort: any failure simply returns ``None`` so callers fall back
+    to their normal error handling.
+    """
+    # Search Lab row first — cheapest and most complete.
+    try:
+        from models import CivitaiSearchImage
+
+        with SessionLocal() as db:
+            row = (
+                db.query(CivitaiSearchImage)
+                .filter(CivitaiSearchImage.civitai_image_id == image_id)
+                .first()
+            )
+            if row is not None and row.uuid:
+                extracted = _extract_bare_civitai_uuid(str(row.uuid).strip())
+                if extracted:
+                    return extracted
+    except Exception:
+        pass
+
+    # Preserved-media sidecar: source_url is a full CDN URL containing the uuid.
+    try:
+        preserved = get_preserved_search_media(image_id)
+        if preserved is not None:
+            extracted = _extract_bare_civitai_uuid(preserved.source_url)
+            if extracted:
+                return extracted
+    except Exception:
+        pass
+
+    return None
+
+
+def _fetch_civitai_uuid_from_post(api: CivitaiAPI, image_id: int, post_id: Optional[int]) -> Optional[str]:
+    """Recover an image's CDN UUID from ``image.getInfinite`` post listings.
+
+    Remote fallback for when the UUID is absent everywhere locally (direct
+    URL import of a never-seen image): the post listing items still carry
+    ``url`` with the bare UUID (verified 2026-12-03, unlike ``image.get``).
+
+    Best-effort: any failure simply returns ``None``.
+    """
+    if post_id is None:
+        return None
+    try:
+        post_id_int = int(post_id)
+    except (TypeError, ValueError):
+        return None
+    if post_id_int <= 0:
+        return None
+
+    try:
+        for item in api.fetch_post_images(post_id_int):
+            if not isinstance(item, dict):
+                continue
+            try:
+                if int(item.get("id")) == image_id:
+                    extracted = _extract_bare_civitai_uuid(str(item.get("url") or ""))
+                    return extracted or (str(item.get("url")).strip() or None)
+            except (TypeError, ValueError):
+                continue
+    except Exception:
+        return None
+    return None
+
+
 def _normalize_mime_type(mime_type: Optional[str]) -> str:
     return str(mime_type or "").split(";", 1)[0].strip().lower()
 
@@ -3316,11 +3414,38 @@ def _resolve_civitai_image_target(
             status_code=404,
         )
 
+    if not isinstance(basic_info, dict):
+        # Non-strict image.get can return None while generation data still
+        # resolved. Give the recovery below a dict to patch into.
+        basic_info = {"id": image_id}
+
     # NOTE: api=None prevents merge_basic_info from making an uncached
     # tag.getVotableTags call.  Tags are fetched separately (and cached) in
     # _prepare_civitai_download via fetch_image_tag_records_cached().
+    if not str(basic_info.get("url") or "").strip():
+        # 2026-11-16: CivitAI scrubbed ``url`` from the image.get response
+        # (now null). Recover the UUID so the CDN URL can still be
+        # constructed — locally first (Search Lab row / preserved-media
+        # sidecar, zero network), then remotely via the image's post
+        # listing (image.getInfinite items still carry the UUID).
+        # Patching basic_info lets CivitaiImage.from_single_image and every
+        # downstream consumer treat it as the normal field.
+        local_uuid = _lookup_local_civitai_uuid(image_id)
+        if local_uuid:
+            basic_info["url"] = local_uuid
+        else:
+            raw_post_id = (
+                basic_info.get("postId")
+                if isinstance(basic_info, dict)
+                else None
+            )
+            remote_uuid = _fetch_civitai_uuid_from_post(
+                api, image_id, raw_post_id
+            )
+            if remote_uuid:
+                basic_info["url"] = remote_uuid
     image = CivitaiImage.from_single_image(
-        basic_info=basic_info or {"id": image_id},
+        basic_info=basic_info,
         generation_data=generation_data or {},
         api=None,
     )

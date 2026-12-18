@@ -2,6 +2,15 @@
 
 ## Design Decisions
 
+### Health probe lifecycle (2026-10)
+The active inline lifespan in `backend/main.py` owns the health monitor: register
+the separate legacy and router task managers, start the isolated DB observer,
+mark ready only after startup has completed, then stop observers on lifespan
+shutdown. `/livez` must remain independent of DB and request worker pools.
+Readiness uses a cached, short-timeout, read-only SQLite observer; do not run
+schema migrations, writes, or upstream checks from health endpoints. The
+observer is process-local and its status data resets on reload.
+
 ### Server requires cd app/ and specific PYTHONPATH
 The backend must be started with `cwd=app/` because:
 1. `main.py` uses top-level imports like `from database import ...` which requires `app/backend/` on PYTHONPATH

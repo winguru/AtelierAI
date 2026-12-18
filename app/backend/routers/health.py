@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from database import get_db
 from fastapi import APIRouter, Depends, HTTPException, status
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 from utils.perf_metrics import (
@@ -19,6 +19,7 @@ from utils.perf_metrics import (
 )
 
 import atelierai.config as _app_config
+from services.health_monitor import health_monitor
 
 router = APIRouter(tags=["health"])
 
@@ -88,6 +89,11 @@ async def read_models_tree():
     return FileResponse("frontend/models.html")
 
 
+@router.get("/status")
+async def read_status_page():
+    return FileResponse("frontend/status.html")
+
+
 # ---------------------------------------------------------------------------
 # Frontend configuration — exposes safe, read-only settings to the UI
 # ---------------------------------------------------------------------------
@@ -119,6 +125,22 @@ async def get_frontend_config():
 # ---------------------------------------------------------------------------
 
 
+@router.get("/livez", response_class=PlainTextResponse)
+async def read_livez():
+    """Process/event-loop liveness only; intentionally independent of DB."""
+    return PlainTextResponse("OK", headers={"Cache-Control": "no-store"})
+
+
+@router.get("/readyz", response_model=dict)
+async def read_readyz():
+    ready, payload = health_monitor.readiness()
+    return JSONResponse(
+        payload,
+        status_code=200 if ready else 503,
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 @router.get("/healthz", response_model=dict)
 def read_healthz(db: Session = Depends(get_db)):
     try:
@@ -134,6 +156,22 @@ def read_healthz(db: Session = Depends(get_db)):
         "database": "ok",
         "app": "atelierai",
     }
+
+
+@router.get("/api/utilities/status", response_model=dict)
+async def get_compact_status():
+    return JSONResponse(
+        health_monitor.compact_status(),
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@router.get("/api/utilities/diagnostics", response_model=dict)
+async def get_diagnostics():
+    return JSONResponse(
+        health_monitor.diagnostics(),
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 # ---------------------------------------------------------------------------

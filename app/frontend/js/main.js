@@ -5850,27 +5850,49 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
-    async function fetchFilterOptions() {
-        const response = await fetch('/api/filters/options');
-        const result = await response.json();
-        if (!response.ok) {
-            throw new Error(result.detail || `HTTP ${response.status}`);
-        }
+    // Single-flight + 2-minute memo for /api/filters/options: the backend
+    // payload is expensive (~20s cold — DISTINCT over 2.2M observations),
+    // and repeated gallery refreshes during imports used to stack fresh
+    // 20s requests, each pinning one of the browser's ~6 per-origin
+    // HTTP/1.1 connections and starving the health poll (2026-10-09).
+    const FILTER_OPTIONS_MEMO_TTL_MS = 120_000;
+    let filterOptionsMemo = null; // { payload, expiresAt }
+    let filterOptionsInflight = null; // Promise
 
-        const tagNamesBySource = result?.tag_names_by_source && typeof result.tag_names_by_source === 'object'
-            ? result.tag_names_by_source
-            : { civitai: [], danbooru: [], prompt: [], user: [] };
-        return {
-            tagNamesBySource,
-            tagNames: Array.isArray(result?.tag_names) ? result.tag_names : [],
-            generationSoftware: Array.isArray(result?.generation_software) ? result.generation_software : [],
-            sourceSites: Array.isArray(result?.source_sites) ? result.source_sites : [],
-            mimetypes: Array.isArray(result?.mimetypes) ? result.mimetypes : [],
-            nsfwRatings: Array.isArray(result?.nsfw_ratings) ? result.nsfw_ratings : [],
-            nsfwSafety: Array.isArray(result?.nsfw_safety) ? result.nsfw_safety : [],
-            artistNames: Array.isArray(result?.artist_names) ? result.artist_names : [],
-            collectionNames: Array.isArray(result?.collection_names) ? result.collection_names : [],
-        };
+    function fetchFilterOptions() {
+        if (filterOptionsMemo && Date.now() < filterOptionsMemo.expiresAt) {
+            return Promise.resolve(filterOptionsMemo.payload);
+        }
+        if (filterOptionsInflight) {
+            return filterOptionsInflight;
+        }
+        filterOptionsInflight = (async () => {
+            try {
+                const response = await fetch('/api/filters/options');
+                const result = await response.json();
+                if (!response.ok) {
+                    throw new Error(result.detail || `HTTP ${response.status}`);
+                }
+                const payload = {
+                    tagNamesBySource: result?.tag_names_by_source && typeof result.tag_names_by_source === 'object'
+                        ? result.tag_names_by_source
+                        : { civitai: [], danbooru: [], prompt: [], user: [] },
+                    tagNames: Array.isArray(result?.tag_names) ? result.tag_names : [],
+                    generationSoftware: Array.isArray(result?.generation_software) ? result.generation_software : [],
+                    sourceSites: Array.isArray(result?.source_sites) ? result.source_sites : [],
+                    mimetypes: Array.isArray(result?.mimetypes) ? result.mimetypes : [],
+                    nsfwRatings: Array.isArray(result?.nsfw_ratings) ? result.nsfw_ratings : [],
+                    nsfwSafety: Array.isArray(result?.nsfw_safety) ? result.nsfw_safety : [],
+                    artistNames: Array.isArray(result?.artist_names) ? result.artist_names : [],
+                    collectionNames: Array.isArray(result?.collection_names) ? result.collection_names : [],
+                };
+                filterOptionsMemo = { payload, expiresAt: Date.now() + FILTER_OPTIONS_MEMO_TTL_MS };
+                return payload;
+            } finally {
+                filterOptionsInflight = null;
+            }
+        })();
+        return filterOptionsInflight;
     }
 
     function formatBytes(bytes) {

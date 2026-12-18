@@ -17,6 +17,7 @@ Routes (all async, all fail-open):
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter
@@ -221,6 +222,134 @@ async def browser_bridge_harvest_status():
     probe = await harvester.probe()
     probe["auto"] = harvester.auto_status()
     return probe
+
+
+_ACTIVITY_CACHE_TTL_S = 30.0
+_activity_cache: dict[str, Any] = {"at": 0.0, "data": None}
+
+
+def _scan_harvest_activity(root: Path) -> dict[str, Any]:
+    """Count harvested records per endpoint (24h + 1h windows) + newest age.
+
+    Cached for 30s (Bridge Lab polls every 10s). The archive tree is
+    exactly 3 levels deep (endpoint/<2hex>/<2hex>/files) — a fixed-depth
+    walk with mtime pruning at each level; a naive rglob stats 130k+
+    entries and takes a minute.
+    """
+    import time
+    from collections import Counter
+
+    now = time.time()
+    cached = _activity_cache.get("data")
+    if cached is not None and now - _activity_cache["at"] < _ACTIVITY_CACHE_TTL_S:
+        return cached
+
+    cutoff = now - 86400
+    per_24h: Counter[str] = Counter()
+    per_1h: Counter[str] = Counter()
+    newest_age_s: float | None = None
+    if root.is_dir():
+        for endpoint_dir in root.iterdir():
+            if not endpoint_dir.is_dir():
+                continue
+            # level 1 shards (2-hex dirs)
+            for l1 in endpoint_dir.iterdir():
+                if not l1.is_dir() or l1.stat().st_mtime < cutoff:
+                    continue
+                # level 2 shards (leaf dirs holding the records)
+                for l2 in l1.iterdir():
+                    if not l2.is_dir() or l2.stat().st_mtime < cutoff:
+                        continue
+                    for p in l2.iterdir():
+                        if not p.name.startswith("harvested_"):
+                            continue
+                        try:
+                            age = now - p.stat().st_mtime
+                        except OSError:
+                            continue
+                        if newest_age_s is None or age < newest_age_s:
+                            newest_age_s = age
+                        if age > 86400:
+                            continue
+                        endpoint = p.name.removeprefix("harvested_").split("_", 1)[0]
+                        per_24h[endpoint] += 1
+                        if age <= 3600:
+                            per_1h[endpoint] += 1
+    result = {
+        "per_24h": per_24h,
+        "per_1h": per_1h,
+        "newest_age_s": newest_age_s,
+    }
+    _activity_cache["at"] = now
+    _activity_cache["data"] = result
+    return result
+
+
+@router.get("/harvest/activity")
+async def browser_bridge_harvest_activity():
+    """Harvest pipeline activity, measured at the ARCHIVE (end of pipe).
+
+    Answers "is my browsing actually being captured end-to-end?" without
+    trusting in-page queues: counts harvested archive records per endpoint
+    over rolling windows, plus the newest capture's age and the unrated
+    staging total. A healthy browsing session shows feed-endpoint counts
+    climbing (image.getInfinite / image.getImagesAsPostsInfinite) and a
+    newest_capture_age that tracks the session.
+    """
+    from collections import Counter
+    from pathlib import Path
+
+    import atelierai.config as app_config
+
+    root = (
+        Path(app_config.IMAGE_RESOURCES_PATH)
+        / "civitai_api_responses"
+        / "latest"
+    )
+    scan_24h = _scan_harvest_activity(root)
+    per_endpoint_24h: Counter[str] = scan_24h["per_24h"]
+    per_endpoint_1h: Counter[str] = scan_24h["per_1h"]
+    newest_age_s = scan_24h["newest_age_s"]
+
+    unrated_total = 0
+    try:
+        from database import SessionLocal
+        from sqlalchemy import text
+
+        with SessionLocal() as db:
+            # Simple NULL-rating link count — the precise latest-link
+            # variant scans the whole links table (slow on 2.4GB DB);
+            # this is a liveness indicator, not an exact review count.
+            row = db.execute(
+                text(
+                    "SELECT COUNT(DISTINCT l.image_id) "
+                    "FROM civitai_search_image_links l "
+                    "WHERE l.rating IS NULL"
+                )
+            ).fetchone()
+            unrated_total = int(row[0]) if row else 0
+    except Exception:  # noqa: BLE001 — best-effort count
+        unrated_total = 0
+
+    # Feed endpoints are the ones that stage images into review; a session
+    # browsing feeds should show these climbing in the 1h window.
+    feed_endpoints = (
+        "image.getInfinite",
+        "image.getImagesAsPostsInfinite",
+        "post.getInfinite",
+    )
+    recent_feed_captures = sum(per_endpoint_1h.get(e, 0) for e in feed_endpoints)
+
+    return {
+        "ok": True,
+        "newest_capture_age_seconds": (
+            round(newest_age_s, 1) if newest_age_s is not None else None
+        ),
+        "captures_last_1h_by_endpoint": dict(per_endpoint_1h.most_common(10)),
+        "captures_last_24h_by_endpoint": dict(per_endpoint_24h.most_common(10)),
+        "feed_captures_last_1h": recent_feed_captures,
+        "unrated_staged_total": unrated_total,
+    }
 
 
 class HarvestSettingsRequest(BaseModel):

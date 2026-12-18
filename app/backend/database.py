@@ -1,11 +1,14 @@
 # ── Memory ───────────────────────────────────────────────────────────────────
 # 📄 docs: app/docs/memories/backend-startup.md
 # ──────────────────────────────────────────────────────────────────────────────
+import time
+
 from sqlalchemy import create_engine, event
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.exc import OperationalError
 from atelierai.config import DATABASE_URL
+from services.health_monitor import health_monitor
 
 is_sqlite = "sqlite" in DATABASE_URL
 
@@ -13,6 +16,42 @@ is_sqlite = "sqlite" in DATABASE_URL
 # For SQLite: allow cross-thread access, increase busy timeout, and prefer WAL mode.
 sqlite_connect_args = {"check_same_thread": False, "timeout": 30} if is_sqlite else {}
 engine = create_engine(DATABASE_URL, connect_args=sqlite_connect_args)
+
+
+@event.listens_for(engine, "before_cursor_execute")
+def _start_health_statement_timer(
+    connection, cursor, statement, parameters, context, executemany
+):
+    context._atelier_health_started = time.perf_counter()
+
+
+@event.listens_for(engine, "after_cursor_execute")
+def _record_health_statement(connection, cursor, statement, parameters, context, executemany):
+    started = getattr(context, "_atelier_health_started", None)
+    if started is None:
+        return
+    try:
+        health_monitor.record_database_statement(
+            statement, time.perf_counter() - started
+        )
+    except Exception:  # noqa: BLE001 — health metrics must never break DB work
+        pass
+
+
+@event.listens_for(engine, "handle_error")
+def _record_health_statement_error(exception_context):
+    context = exception_context.execution_context
+    started = getattr(context, "_atelier_health_started", None)
+    if started is None:
+        return
+    try:
+        health_monitor.record_database_statement(
+            exception_context.statement or "statement",
+            time.perf_counter() - started,
+            exception_context.original_exception,
+        )
+    except Exception:  # noqa: BLE001 — health metrics must never break DB work
+        pass
 
 
 if is_sqlite:

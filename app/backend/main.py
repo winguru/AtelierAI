@@ -26,6 +26,7 @@ import tempfile
 import threading
 import time
 import urllib.parse as _urlparse
+import concurrent.futures
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -306,6 +307,7 @@ from services.metadata_extraction import extract_civitai_nsfw_level
 from services.model_reference_service import ModelReferenceService
 from services.taxonomy_service import TaxonomyService
 from utils.perf_metrics import perf_print, startup_timer
+from services.health_monitor import HealthMetricsMiddleware, health_monitor
 from utils.url_helpers import build_civitai_url as _build_civitai_url
 
 from atelierai.civitai.civitai import CivitaiPrivateScraper
@@ -504,6 +506,12 @@ _JSON_CACHE_SCHEMA_VERSION = int(os.getenv("ATELIER_JSON_CACHE_SCHEMA_VERSION", 
 _FILTER_OPTIONS_CACHE_TTL_SECONDS = max(
     1.0, float(os.getenv("ATELIER_FILTER_OPTIONS_CACHE_TTL_SECONDS", "120"))
 )
+# Single-flight for /api/filters/options: the DISTINCT-over-observations join
+# takes ~25s on the 2.2M-row table, and concurrent callers each used to run
+# their own copy — every one holding a request slot + browser connection for
+# the full duration (observed stacking during imports, 2026-10-09).
+_filter_options_inflight: Optional[concurrent.futures.Future] = None
+_filter_options_inflight_lock = threading.Lock()
 _search_cache_lock = threading.RLock()
 _search_cache_version = 0
 _gallery_cache_version = 0  # Only bumped on image-affecting changes
@@ -1378,6 +1386,14 @@ def _main() -> None:
         reload=args.reload,
         log_level=args.log_level,
         access_log=not args.no_access_log,
+        # Bound graceful shutdown: with the default (None) uvicorn waits for
+        # open connections FOREVER before finishing a reload/stop. A single
+        # wedged request (browser-bridge lock holder, stalled video stream)
+        # therefore blocked every dev reload — the old worker held port 8000
+        # while the supervisor waited in do_wait (observed across the
+        # 2026-10-07..09 incidents). 10s is long enough for real work to
+        # drain, short enough that stale connections can't wedge restarts.
+        timeout_graceful_shutdown=10,
         **reload_kwargs,
     )
 
@@ -1527,6 +1543,7 @@ def _commit_with_lock_retry(db: Session, context: str = "database write") -> Non
             db.commit()
             return
         except OperationalError as e:
+            health_monitor.record_database_statement("COMMIT", 0.0, e)
             locked_error = (
                 "database is locked" in str(e).lower()
                 or "sqlite_busy" in str(e).lower()
@@ -3331,6 +3348,8 @@ def _resolve_civitai_image_target(
         mime_type=mime_type,
     )
     url_hash = (basic_info or {}).get("url") if isinstance(basic_info, dict) else None
+    if isinstance(url_hash, str):
+        url_hash = url_hash.strip()
     perceptual_hash = (
         (basic_info or {}).get("hash") if isinstance(basic_info, dict) else None
     )
@@ -15603,7 +15622,35 @@ async def lifespan(app: FastAPI):
 
     print("AtelierAI API is ready to go!")
 
+    import asyncio
+
+    from core.lifespan import task_manager as router_task_manager
+
+    health_monitor.set_task_managers(
+        {"legacy": task_manager, "routers": router_task_manager}
+    )
+    health_monitor.start()
+    health_monitor.mark_ready()
+
+    async def _monitor_event_loop() -> None:
+        loop = asyncio.get_running_loop()
+        expected = loop.time() + 1.0
+        while True:
+            await asyncio.sleep(1.0)
+            actual = loop.time()
+            health_monitor.set_event_loop_lag(max(0.0, actual - expected) * 1000)
+            expected = actual + 1.0
+
+    event_loop_monitor = asyncio.create_task(_monitor_event_loop())
+
     yield
+
+    health_monitor.stop()
+    event_loop_monitor.cancel()
+    try:
+        await event_loop_monitor
+    except asyncio.CancelledError:
+        pass
 
     print("Shutting down AtelierAI API...")
 
@@ -15640,6 +15687,8 @@ app = FastAPI(
     redoc_url="/redoc",
     openapi_url="/openapi.json",
 )
+
+app.add_middleware(HealthMetricsMiddleware, routes=app.router.routes)
 
 # Compress larger JSON responses (e.g., taxonomy tree state payloads).
 app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=5)
@@ -20752,8 +20801,15 @@ def get_artists(
 def get_filter_options(
     request: Request,
     response: Response,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db),  # noqa: ARG001 — kept for router compat
 ):
+    """Serve gallery filter options (cache headers + single-flight compute).
+
+    The expensive payload (DISTINCT join over 2.2M observations, ~25s cold)
+    is computed once for all concurrent callers on a private thread — see
+    ``_get_filter_options_payload``. ``db`` is accepted but unused: the
+    compute opens its own session so joiners never hold pool workers.
+    """
     cache_key = _build_search_cache_key("filter_options", payload={})
     cache_headers = _build_json_cache_headers(cache_key, max_age_seconds=15)
     for header_name, header_value in cache_headers.items():
@@ -20761,6 +20817,41 @@ def get_filter_options(
     if _should_return_json_not_modified(request, cache_headers):
         return Response(status_code=304, headers=cache_headers)
 
+    return _get_filter_options_payload()
+
+
+def _get_filter_options_payload() -> dict:
+    """Return the filter-options payload, coalescing concurrent callers.
+
+    Single-flight: the DISTINCT join over the 2.2M-row observations table
+    takes ~25s cold; without this, every concurrent request ran its own
+    copy, each pinning a request slot and a browser connection (observed
+    stacking during imports, 2026-10-09). The compute runs on a private
+    thread with its OWN session so joiners never block a threadpool worker
+    on someone else's query.
+    """
+    global _filter_options_inflight
+
+    cache_key = _build_search_cache_key("filter_options", payload={})
+    cached_options = _search_cache_get(cache_key)
+    if isinstance(cached_options, dict):
+        return cached_options
+
+    with _filter_options_inflight_lock:
+        inflight = _filter_options_inflight
+        if inflight is None or inflight.done():
+            executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+            inflight = executor.submit(_compute_filter_options_payload)
+            _filter_options_inflight = inflight
+            # Single-use executor: retire it once the lone task finishes.
+            inflight.add_done_callback(lambda _f: executor.shutdown(wait=False))
+
+    return inflight.result()
+
+
+def _compute_filter_options_payload() -> dict:
+    """Compute filter options on the caller's thread with a private session."""
+    cache_key = _build_search_cache_key("filter_options", payload={})
     cached_options = _search_cache_get(cache_key)
     if isinstance(cached_options, dict):
         return cached_options
@@ -20865,93 +20956,94 @@ def get_filter_options(
         rating_tokens.update(ratings)
         safety_tokens.update(safeties)
 
-    tag_names_by_source = _gallery_tag_names_by_source_from_observations(db)
-    tag_names = sorted(
-        {name for names in tag_names_by_source.values() for name in names}
-    )
-
-    source_site_rows = (
-        db.query(ImageModel.source_site).filter(_active_image_filter()).distinct().all()
-    )
-    mimetype_rows = (
-        db.query(ImageModel.mimetype).filter(_active_image_filter()).distinct().all()
-    )
-
-    artist_name_rows = (
-        db.query(Artist.name)
-        .join(ImageModel, ImageModel.artist_id == Artist.id)
-        .filter(_active_image_filter())
-        .distinct()
-        .all()
-    )
-    collection_name_rows = (
-        db.query(CollectionModel.name)
-        .join(
-            ImageCollectionMembership,
-            ImageCollectionMembership.collection_id == CollectionModel.id,
+    with SessionLocal() as db:
+        tag_names_by_source = _gallery_tag_names_by_source_from_observations(db)
+        tag_names = sorted(
+            {name for names in tag_names_by_source.values() for name in names}
         )
-        .join(ImageModel, ImageModel.id == ImageCollectionMembership.image_id)
-        .filter(_active_image_filter())
-        .distinct()
-        .all()
-    )
 
-    generation_software_rows = (
-        db.query(func.json_extract(ImageModel.json_metadata, "$.generation_software"))
-        .filter(_active_image_filter())
-        .distinct()
-        .all()
-    )
-
-    rating_tokens: set[str] = set()
-    safety_tokens: set[str] = set()
-    generation_software_values = [row[0] for row in generation_software_rows]
-
-    nsfw_rows = (
-        db.query(
-            ImageModel.user_nsfw_rating,
-            ImageModel.user_nsfw_safety_class,
-            func.json_extract(ImageModel.json_metadata, "$.nsfw_rating"),
-            func.json_extract(ImageModel.json_metadata, "$.nsfw_safety"),
-            func.json_extract(ImageModel.json_metadata, "$.nsfw_ratings"),
-            func.json_extract(ImageModel.json_metadata, "$.civitai.nsfwLevel"),
-            func.json_extract(ImageModel.json_metadata, "$.civitai.meta.nsfwLevel"),
-            func.json_extract(ImageModel.json_metadata, "$.civitai.image.nsfwLevel"),
+        source_site_rows = (
+            db.query(ImageModel.source_site).filter(_active_image_filter()).distinct().all()
         )
-        .filter(_active_image_filter())
-        .all()
-    )
-    for nsfw_row in nsfw_rows:
-        for value in nsfw_row:
-            _collect_nsfw_tokens_from_value(value, rating_tokens, safety_tokens)
+        mimetype_rows = (
+            db.query(ImageModel.mimetype).filter(_active_image_filter()).distinct().all()
+        )
 
-    payload = {
-        "tag_names_by_source": tag_names_by_source,
-        "tag_names": tag_names,
-        "generation_software": _sorted_unique_text(generation_software_values),
-        "source_sites": _sorted_unique_text([row[0] for row in source_site_rows]),
-        "mimetypes": _sorted_unique_text([row[0] for row in mimetype_rows]),
-        "nsfw_ratings": sorted(
-            rating_tokens,
-            key=lambda item: (
-                ["PG", "PG13", "R", "X", "XXX", "N/A"].index(item)
-                if item in {"PG", "PG13", "R", "X", "XXX", "N/A"}
-                else 999
+        artist_name_rows = (
+            db.query(Artist.name)
+            .join(ImageModel, ImageModel.artist_id == Artist.id)
+            .filter(_active_image_filter())
+            .distinct()
+            .all()
+        )
+        collection_name_rows = (
+            db.query(CollectionModel.name)
+            .join(
+                ImageCollectionMembership,
+                ImageCollectionMembership.collection_id == CollectionModel.id,
+            )
+            .join(ImageModel, ImageModel.id == ImageCollectionMembership.image_id)
+            .filter(_active_image_filter())
+            .distinct()
+            .all()
+        )
+
+        generation_software_rows = (
+            db.query(func.json_extract(ImageModel.json_metadata, "$.generation_software"))
+            .filter(_active_image_filter())
+            .distinct()
+            .all()
+        )
+
+        rating_tokens: set[str] = set()
+        safety_tokens: set[str] = set()
+        generation_software_values = [row[0] for row in generation_software_rows]
+
+        nsfw_rows = (
+            db.query(
+                ImageModel.user_nsfw_rating,
+                ImageModel.user_nsfw_safety_class,
+                func.json_extract(ImageModel.json_metadata, "$.nsfw_rating"),
+                func.json_extract(ImageModel.json_metadata, "$.nsfw_safety"),
+                func.json_extract(ImageModel.json_metadata, "$.nsfw_ratings"),
+                func.json_extract(ImageModel.json_metadata, "$.civitai.nsfwLevel"),
+                func.json_extract(ImageModel.json_metadata, "$.civitai.meta.nsfwLevel"),
+                func.json_extract(ImageModel.json_metadata, "$.civitai.image.nsfwLevel"),
+            )
+            .filter(_active_image_filter())
+            .all()
+        )
+        for nsfw_row in nsfw_rows:
+            for value in nsfw_row:
+                _collect_nsfw_tokens_from_value(value, rating_tokens, safety_tokens)
+
+        payload = {
+            "tag_names_by_source": tag_names_by_source,
+            "tag_names": tag_names,
+            "generation_software": _sorted_unique_text(generation_software_values),
+            "source_sites": _sorted_unique_text([row[0] for row in source_site_rows]),
+            "mimetypes": _sorted_unique_text([row[0] for row in mimetype_rows]),
+            "nsfw_ratings": sorted(
+                rating_tokens,
+                key=lambda item: (
+                    ["PG", "PG13", "R", "X", "XXX", "N/A"].index(item)
+                    if item in {"PG", "PG13", "R", "X", "XXX", "N/A"}
+                    else 999
+                ),
             ),
-        ),
-        "nsfw_safety": sorted(
-            safety_tokens,
-            key=lambda item: (
-                ["Safe", "Mature", "Explicit", "N/A"].index(item)
-                if item in {"Safe", "Mature", "Explicit", "N/A"}
-                else 999
+            "nsfw_safety": sorted(
+                safety_tokens,
+                key=lambda item: (
+                    ["Safe", "Mature", "Explicit", "N/A"].index(item)
+                    if item in {"Safe", "Mature", "Explicit", "N/A"}
+                    else 999
+                ),
             ),
-        ),
-        "artist_names": _sorted_unique_text([row[0] for row in artist_name_rows]),
-        "collection_names": _sorted_unique_text(
-            [row[0] for row in collection_name_rows]
-        ),
-    }
+            "artist_names": _sorted_unique_text([row[0] for row in artist_name_rows]),
+            "collection_names": _sorted_unique_text(
+                [row[0] for row in collection_name_rows]
+            ),
+        }
     _search_cache_put(cache_key, payload, ttl_seconds=_FILTER_OPTIONS_CACHE_TTL_SECONDS)
     return payload
 

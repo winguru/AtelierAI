@@ -1,0 +1,71 @@
+.backend-health-banner {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  width: 100%;
+  margin: 0 0 0.75rem;
+  padding: 0.65rem 0.8rem;
+  border: 1px solid var(--stroke);
+  border-left: 4px solid #a95d1a;
+  border-radius: 6px;
+  background: color-mix(in oklab, var(--panel) 90%, #f1c77c 10%);
+  color: var(--ink);
+  font: inherit;
+}
+
+.backend-health-banner[data-severity="critical"] {
+  border-left-color: #b13a32;
+  background: color-mix(in oklab, var(--panel) 88%, #e8877d 12%);
+}
+
+.backend-health-banner[hidden] {
+  display: none;
+}
+
+.backend-health-banner__message {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+}
+
+.backend-health-banner__actions {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  flex: 0 0 auto;
+}
+
+.backend-health-banner a,
+.backend-health-banner button {
+  color: inherit;
+  font: inherit;
+}
+
+.backend-health-banner a {
+  font-weight: 700;
+  text-underline-offset: 0.15em;
+}
+
+.backend-health-banner__dismiss {
+  min-width: 2rem;
+  min-height: 2rem;
+  border: 1px solid currentColor;
+  border-radius: 5px;
+  background: transparent;
+  cursor: pointer;
+}
+
+.backend-health-link[aria-current="page"] {
+  border-color: var(--accent, #a83f19);
+}
+
+@media (max-width: 620px) {
+  .backend-health-banner {
+    align-items: flex-start;
+    gap: 0.45rem;
+  }
+
+  .backend-health-banner__actions {
+    gap: 0.35rem;
+  }
+}

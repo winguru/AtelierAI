@@ -15,6 +15,7 @@ import io
 import logging
 import re
 import threading
+import time
 from typing import Any
 from urllib.parse import quote, urljoin, urlparse
 
@@ -23,8 +24,8 @@ import requests
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from fastapi.responses import FileResponse
 from PIL import Image, ImageOps
-from sqlalchemy import Text as sa_Text, func as sa_func, or_ as sa_or
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import Text as sa_Text, case as sa_case, func as sa_func, or_ as sa_or, update as sa_update
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from database import SessionLocal, get_db
@@ -1589,6 +1590,7 @@ def _update_artist_preference(
     *,
     rating: str,
     previous_rating: str | None = None,
+    link_id: int | None = None,
 ) -> None:
     """Update keep/skip/discard counters for the artist, if known.
 
@@ -1597,6 +1599,20 @@ def _update_artist_preference(
     rating (if any): when it equals ``rating`` the counters are already
     correct, so nothing is incremented — this keeps repeated keypresses
     and re-discards from inflating counts.
+
+    Counter transitions are computed SQL-side, NOT Python read-modify-
+    write: concurrent /rate POSTs (fast z-key review runs requests in
+    parallel) each read the same stale counter and overwrite each other —
+    four simultaneous keeps left keeps=1 instead of 4 (lost update,
+    observed as "aggregate numbers decrease after a while").
+
+    When ``link_id`` is given (the /rate path), the transition derives
+    the link's previous rating from a subquery on its CURRENT database
+    value — evaluated atomically under SQLite's write lock, so no stale
+    snapshot can double-apply a transition. Call it BEFORE assigning the
+    link's new rating (the ORM flush must write the link after the
+    counters read it). A brand-new link (id not yet in the DB, first
+    rating) yields NULL → decrement arm is 0.
     """
     if rating not in ("keep", "skip", "discard"):
         return
@@ -1633,25 +1649,79 @@ def _update_artist_preference(
         db.flush()
 
     # Only move counters on a rating transition. Re-applying the same rating
-    # (repeat keypress, artist-discard after manual 'x') is a no-op.
-    if previous_rating == rating:
+    # (repeat keypress, artist-discard after manual 'x') is a no-op. (The
+    # atomic link_id path ALSO self-guards: old == rating → net zero.)
+    if previous_rating == rating and link_id is None:
         return
-
-    # When switching away from a previous rating, decrement its counter so
-    # the counters always reflect the link's current rating.
+    if link_id is not None:
+        _transition_artist_counters_atomic(
+            db, pref, link_id=link_id, rating=rating
+        )
+        return
+    # Fallback (batch-discard path): single-request transaction, the
+    # caller's previous_rating read is authoritative. SQL-side increments
+    # still keep each step atomic.
     if previous_rating == "keep":
-        pref.keeps = max((pref.keeps or 0) - 1, 0)
+        pref.keeps = sa_func.max(CivitaiArtistPreference.keeps - 1, 0)
     elif previous_rating == "skip":
-        pref.skips = max((pref.skips or 0) - 1, 0)
+        pref.skips = sa_func.max(CivitaiArtistPreference.skips - 1, 0)
     elif previous_rating == "discard":
-        pref.discards = max((pref.discards or 0) - 1, 0)
+        pref.discards = sa_func.max(CivitaiArtistPreference.discards - 1, 0)
 
     if rating == "keep":
-        pref.keeps = (pref.keeps or 0) + 1
+        pref.keeps = CivitaiArtistPreference.keeps + 1
     elif rating == "skip":
-        pref.skips = (pref.skips or 0) + 1
+        pref.skips = CivitaiArtistPreference.skips + 1
     else:
-        pref.discards = (pref.discards or 0) + 1
+        pref.discards = CivitaiArtistPreference.discards + 1
+
+
+def _transition_artist_counters_atomic(
+    db: Session, pref: CivitaiArtistPreference, *, link_id: int, rating: str
+) -> None:
+    """One-statement counter transition driven by the link's live rating.
+
+    The decrement arm reads the link's CURRENT rating via scalar subquery
+    (NULL for a not-yet-inserted link → no decrement); the increment arm
+    is the new rating (a Python-known constant). Because SQLite evaluates
+    the whole UPDATE under the write lock, two concurrent ratings of the
+    same image can never both "see" the same old rating — exactly one
+    transition lands per committed link state.
+
+    Executed via Core ``db.execute`` IMMEDIATELY (not deferred ORM
+    assignment): statement order relative to the link's own UPDATE is
+    then explicit — this must run while the link still carries its OLD
+    rating, before the caller assigns the new one.
+    """
+    old = (
+        db.query(CivitaiSearchImageLink.rating)
+        .filter(CivitaiSearchImageLink.id == link_id)
+        .scalar_subquery()
+    )
+    old_keep = sa_case((old == "keep", 1), else_=0)
+    old_skip = sa_case((old == "skip", 1), else_=0)
+    old_discard = sa_case((old == "discard", 1), else_=0)
+
+    db.execute(
+        sa_update(CivitaiArtistPreference)
+        .where(CivitaiArtistPreference.id == pref.id)
+        .values(
+            keeps=sa_func.max(
+                CivitaiArtistPreference.keeps - old_keep + int(rating == "keep"),
+                0,
+            ),
+            skips=sa_func.max(
+                CivitaiArtistPreference.skips - old_skip + int(rating == "skip"),
+                0,
+            ),
+            discards=sa_func.max(
+                CivitaiArtistPreference.discards
+                - old_discard
+                + int(rating == "discard"),
+                0,
+            ),
+        )
+    )
 
 
 @router.get("/debug/{image_id}", response_model=dict)
@@ -1692,7 +1762,58 @@ def rate_civitai_image(
       future search results.
     * **keep** clears any previous exclusion.
     * **skip** advances without changing the exclusion state.
+
+    Concurrent ratings (fast z-key review fires parallel POSTs) can hit
+    SQLite WAL snapshot conflicts — ``OperationalError`` raised
+    immediately, NOT retried by busy_timeout (the session's read snapshot
+    is stale the moment another writer commits). Left unhandled the
+    request 500s, the client rolls back its optimistic tag, and the image
+    appears to revert to unrated. Retry the whole transaction with fresh
+    state: each attempt re-queries, so the link lookup and artist-counter
+    read start from the latest committed snapshot.
     """
+    for attempt in range(4):
+        try:
+            result = _rate_transaction(db, payload)
+            break
+        except (IntegrityError, OperationalError) as exc:
+            # IntegrityError: concurrent first-rating of the same image —
+            # both requests pass the "row not found" check and INSERT; the
+            # loser violates the civitai_image_id UNIQUE constraint. The
+            # retried attempt finds the winner's row and proceeds.
+            # OperationalError: WAL snapshot conflict (see docstring).
+            db.rollback()
+            if attempt == 3:
+                raise HTTPException(
+                    status_code=503,
+                    detail=f"Rating write failed after retries: {exc}",
+                ) from exc
+            # Jittered backoff, well under the client's 30s timeout.
+            time.sleep(0.05 * (2**attempt))
+
+    img = _get_search_image(db, payload.civitai_image_id)
+    if payload.rating == "keep" and img is not None:
+        _preserve_rating_in_background(payload, img)
+
+    return result
+
+
+def _get_search_image(
+    db: Session, civitai_image_id: int
+) -> CivitaiSearchImage | None:
+    """Fetch the search-image row for a CivitAI image id (helper)."""
+    return (
+        db.query(CivitaiSearchImage)
+        .filter(CivitaiSearchImage.civitai_image_id == civitai_image_id)
+        .first()
+    )
+
+
+def _rate_transaction(
+    db: Session, payload: CivitaiImageRatingRequest
+) -> CivitaiImageRatingResponse:
+    """One rating write transaction. Raises OperationalError on lock/snapshot
+    conflicts so the caller can retry with fresh state."""
     img = _upsert_search_image(db, payload)
 
     is_excluded = payload.rating == "discard"
@@ -1730,13 +1851,12 @@ def rate_civitai_image(
         db.add(link)
 
     previous_rating = link.rating
-    link.rating = payload.rating
-    link.is_excluded = is_excluded
-    if payload.position is not None:
-        link.position = payload.position
 
-    # Update artist preference counters for all rating types.  Pass the
-    # prior rating so re-pressing the same key doesn't double-count.
+    # Update artist preference counters for all rating types.  Runs the
+    # counter transition BEFORE the link's new rating is assigned: the
+    # atomic UPDATE's subquery must read the link's CURRENT (pre-update)
+    # rating, and an immediate db.execute fixes statement order regardless
+    # of ORM flush ordering.
     if payload.rating in ("keep", "skip", "discard"):
         _update_artist_preference(
             db,
@@ -1744,22 +1864,13 @@ def rate_civitai_image(
             artist_name=payload.artist_name,
             rating=payload.rating,
             previous_rating=previous_rating,
+            link_id=link.id,
         )
 
+    link.rating = payload.rating
+    link.is_excluded = is_excluded
+
     db.commit()
-
-    # ── Deletion-proof "keep" ratings ───────────────────────────────────
-    # CivitAI removes entire portfolios on blacklisting/moderation and
-    # the assets are NEVER recoverable from their CDN afterwards (observed
-    # 2026-10: keep-rated 144066438/439 gone within 9 days of publishing;
-    # only locally-preserved bytes + archived metadata survived). A "keep"
-    # is the strongest intent signal we have — preserve the original in
-    # the background (server-side, best-effort, never blocks the rating;
-    # skips images already preserved, and skips "skip"/"discard" which
-    # express no archival intent).
-    if payload.rating == "keep":
-        _preserve_rating_in_background(payload, img)
-
     return CivitaiImageRatingResponse(
         status="ok", rating=payload.rating, is_excluded=is_excluded
     )

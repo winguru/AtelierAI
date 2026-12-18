@@ -9,6 +9,7 @@
 
 ## Pending
 
+- [ ] **Persist runtime performance metrics and add Grafana dashboards.** The current `/status` diagnostics keep bounded process-local history and reset on restart. Evaluate Prometheus/OpenMetrics scraping versus InfluxDB for durable time-series retention, including metric cardinality, storage sizing, deployment/authentication, and Grafana dashboards. InnoDB is a MySQL storage engine, not a time-series database.
 - [ ] Add a "CivitAI Post Title" column to the database and display it in the Sync Lab UI, alongside the existing "CivitAI Post ID" column. This will help users more easily identify which CivitAI post each image belongs to without needing to cross-reference post IDs.
 - [ ] Add CivitAI Post ID, Title, and Index fields to the ImageData dataclass and ensure they are populated when fetching image data from the database. This will allow the Sync Lab UI to display this information for each image and enable sorting/filtering by CivitAI post metadata in the future if desired.
 - [ ] Update the CivitAI sync process to populate the new CivitAI Post Title field in the database when syncing images. This will ensure that existing images in the database have their post titles filled in without requiring a separate backfill process.

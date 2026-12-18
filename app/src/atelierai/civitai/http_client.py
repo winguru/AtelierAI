@@ -627,6 +627,26 @@ class CivitaiHttpClient:
         """
         try:
             instance = cls._get_any_instance()
+            total_duration = max(0.0, time.monotonic() - envelope.enqueued_at)
+            try:
+                from services.health_monitor import health_monitor
+
+                attempts = timing.get("attempts") or []
+                last_attempt = attempts[-1] if attempts else {}
+                health_monitor.record_event(
+                    "civitai_http",
+                    f"{envelope.request_type.value}.{envelope.endpoint}",
+                    float(timing.get("http_elapsed_seconds") or total_duration),
+                    str(last_attempt.get("outcome") or "completed"),
+                )
+                health_monitor.record_event(
+                    "civitai_queue",
+                    envelope.request_type.value,
+                    float(timing.get("queue_wait_seconds") or 0.0),
+                    "completed",
+                )
+            except Exception:
+                pass
             record_transport_event(
                 {
                     "request_id": uuid4().hex[:12],
@@ -637,9 +657,7 @@ class CivitaiHttpClient:
                     "url": envelope.url,  # sanitized by transport_log
                     "method": envelope.method,
                     "queue_wait_seconds": timing.get("queue_wait_seconds"),
-                    "total_duration_seconds": round(
-                        time.monotonic() - envelope.enqueued_at, 4
-                    ),
+                    "total_duration_seconds": round(total_duration, 4),
                     "max_attempts": instance._max_attempts if instance else None,
                     **timing,
                 }

@@ -22,6 +22,14 @@ from atelierai.civitai.http_client import CivitaiRequestError
 _cache_root = Path(app_config.IMAGE_RESOURCES_PATH) / "civitai_search_media"
 _locks_guard = threading.Lock()
 _image_locks: dict[int, threading.Lock] = {}
+
+# Per-image in-flight guard for the browser preserve lane: a second preview
+# POST for an image already being preserved returns immediately (skipped)
+# instead of piling another hung bridge request on top. Without this, one
+# wedged sidecar page produced six concurrent preserve-via-bridge requests
+# (~950s each, observed 2026-10-08) — one per fullscreen preview debounce.
+_bridge_inflight: set[int] = set()
+_bridge_inflight_guard = threading.Lock()
 _UUID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F-]{20,}")
 _ALLOWED_MEDIA_HOSTS = {
     "image.civitai.com",
@@ -311,6 +319,27 @@ def preserve_search_media_via_bridge(
     if existing is not None:
         return existing
 
+    # Single-flight: another request is already preserving this image —
+    # return None so THIS caller reports preserved=false immediately. The
+    # winner's result lands in the cache; the frontend falls back to the
+    # direct CDN preview path either way.
+    with _bridge_inflight_guard:
+        if image_id in _bridge_inflight:
+            return None
+        _bridge_inflight.add(image_id)
+    try:
+        return _preserve_via_bridge_locked(image_id, metadata)
+    finally:
+        with _bridge_inflight_guard:
+            _bridge_inflight.discard(image_id)
+
+
+def _preserve_via_bridge_locked(
+    image_id: int,
+    metadata: dict[str, Any],
+) -> PreservedSearchMedia | None:
+    """Body of preserve_search_media_via_bridge (caller holds in-flight slot)."""
+
     # Single URL: build the CDN original from the uuid (the same URL the
     # fullscreen preview displays — never a candidate ladder).
     uuid = _uuid_from_metadata(metadata)
@@ -330,6 +359,14 @@ def preserve_search_media_via_bridge(
     # loop in a worker thread so this stays callable from sync contexts
     # WITHOUT poisoning the server's running event loop (asyncio.run inside
     # a threadpool endpoint can deadlock Playwright's attached loop).
+    #
+    # NOTE: the executor is deliberately NOT joined on timeout. Exiting the
+    # `with` block of a ThreadPoolExecutor waits for the worker thread, and
+    # a thread blocked inside a wedged CDP evaluate never returns — so the
+    # context manager turned the 120s timeout into an infinite hang
+    # (observed 2026-10-08: preserve-via-bridge requests stuck ~950s). On
+    # timeout we abandon the thread; asyncio.run inside it will eventually
+    # raise when the underlying transport dies, and the thread exits alone.
     import asyncio
     import concurrent.futures as _cf
 
@@ -346,11 +383,15 @@ def preserve_search_media_via_bridge(
         except Exception:  # noqa: BLE001 — browser lane is best-effort
             return None
 
+    pool = _cf.ThreadPoolExecutor(max_workers=1)
     try:
-        with _cf.ThreadPoolExecutor(max_workers=1) as pool:
-            result = pool.submit(_fetch_sync).result(timeout=120)
+        result = pool.submit(_fetch_sync).result(timeout=120)
     except Exception:  # noqa: BLE001 — browser lane is best-effort
         return None
+    finally:
+        # shutdown(wait=False) abandons a still-running worker instead of
+        # blocking on it; python 3.9+ doesn't cancel_futures on running work.
+        pool.shutdown(wait=False, cancel_futures=True)
     if not isinstance(result, dict) or not result.get("ok"):
         return None
 

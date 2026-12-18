@@ -637,6 +637,93 @@ class TestCloseSuspendedWhileErroring:
         page.close.assert_awaited_once()
 
 
+class TestPendingPageCloseRecovery:
+    """Pending-health tabs (never observed traffic) get one recovery reload,
+    not a silent close — the wrapper may have missed the initial burst."""
+
+    def _pending_page(self, url: str):
+        page = MagicMock()
+        page.url = url
+        page.evaluate = AsyncMock(
+            return_value={"apiOkAt": 0, "apiErrAt": 0, "apiLastStatus": None}
+        )
+        page.reload = AsyncMock()
+        page.close = AsyncMock()
+        return page
+
+    def _make_harvester(self):
+        h = CivitaiPageHarvester(bridge=MagicMock())
+        h._bridge = MagicMock()
+        h._bridge._browser = MagicMock()
+        h.set_auto_close_seconds(5.0)
+        return h
+
+    def _run_close_with_frozen_clock(self, h, pages, now: float = 10_000.0):
+        ctx = MagicMock()
+        ctx.pages = pages
+        h._bridge._browser.contexts = [ctx]
+        import atelierai.civitai.page_harvester as ph
+
+        orig_monotonic = ph.time.monotonic
+        ph.time.monotonic = lambda: now
+        try:
+            asyncio.run(h._maybe_close_idle_pages(h._bridge))
+        finally:
+            ph.time.monotonic = orig_monotonic
+
+    def test_pending_idle_page_gets_one_reload_not_close(self) -> None:
+        h = self._make_harvester()
+        page = self._pending_page("https://civitai.red/posts/22051050")
+        h._page_last_active[id(page)] = 100.0
+
+        self._run_close_with_frozen_clock(h, [page])
+        page.reload.assert_awaited_once()  # recovery first, not close
+        page.close.assert_not_awaited()
+        assert h._auto_stats.get("pending_pages_reloaded") == 1
+
+    def test_pending_page_closed_after_failed_recovery(self) -> None:
+        h = self._make_harvester()
+        page = self._pending_page("https://civitai.red/posts/22051050")
+        h._page_last_active[id(page)] = 100.0
+
+        # First pass: recovery reload issued, idle window restarted.
+        self._run_close_with_frozen_clock(h, [page], now=10_000.0)
+        # Second pass after the window elapses again: still pending → close.
+        self._run_close_with_frozen_clock(h, [page], now=20_000.0)
+        page.reload.assert_awaited_once()  # exactly one recovery attempt
+        page.close.assert_awaited_once()
+
+    def test_pending_page_within_window_untouched(self) -> None:
+        h = self._make_harvester()
+        page = self._pending_page("https://civitai.red/posts/22051050")
+        h._page_last_active[id(page)] = 9_998.0  # 2s idle < 5s window
+
+        self._run_close_with_frozen_clock(h, [page], now=10_000.0)
+        page.reload.assert_not_awaited()
+        page.close.assert_not_awaited()
+
+    def test_traffic_restores_recovery_allowance(self) -> None:
+        """After a page observes real traffic, its one-time recovery
+        allowance is restored (a later navigation may re-lose the wrapper)."""
+        h = self._make_harvester()
+        page = self._pending_page("https://civitai.red/posts/22051050")
+        h._page_last_active[id(page)] = 100.0
+
+        # First pass: recovery reload issued; guard now spent.
+        self._run_close_with_frozen_clock(h, [page], now=10_000.0)
+        assert id(page) in h._pending_reloaded
+
+        # Page observes traffic → allowance restored via the probe path.
+        page.evaluate = AsyncMock(
+            return_value={"apiOkAt": 10_100, "apiErrAt": 0, "apiLastStatus": 200}
+        )
+        h._page_last_active[id(page)] = 100.0  # idle again
+        self._run_close_with_frozen_clock(h, [page], now=20_000.0)
+        assert id(page) not in h._pending_reloaded
+        # Healthy + idle beyond window → closed (normal rules resume).
+        page.close.assert_awaited_once()
+
+
 class TestBareMetadataQuarantine:
     """_fetch_bare_metadata: cache-first + dead-id quarantine.
 

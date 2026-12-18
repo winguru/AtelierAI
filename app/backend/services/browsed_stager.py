@@ -34,6 +34,11 @@ from sqlalchemy.orm import Session
 
 _STAGE_LOCK = threading.Lock()
 
+# Commit the staging batch every N files (see stage_harvested_feeds): bounds
+# each SQLite write-lock hold so concurrent /rate writes interleave between
+# chunks instead of waiting out the 30s busy timeout.
+_COMMIT_CHUNK = 25
+
 
 def _resolve_tag_names(db: Session, tag_ids: list[int]) -> list[str]:
     """Resolve civitai tag ids to names via concept_aliases (local, no network).
@@ -118,6 +123,62 @@ def _decode_feed_items(response: Any) -> list[dict[str, Any]]:
     return [i for i in items if isinstance(i, dict)] if isinstance(items, list) else []
 
 
+def _decode_posts_feed_items(response: Any) -> list[dict[str, Any]]:
+    """Decode an image.getImagesAsPostsInfinite response into IMAGE dicts.
+
+    The posts feed (video galleries, user /videos tabs, post-style feeds)
+    returns POST items that each nest an ``images`` list. The upsert works
+    on IMAGE-level rows, so flatten: each nested image inherits its post's
+    postId/user for staging (the nested image already carries id/hash/
+    height/name). Post-level fields the image rows use (post_id, artist)
+    are copied down when the nested item lacks them.
+    """
+    posts = _decode_feed_items(response)
+    images: list[dict[str, Any]] = []
+    for post in posts:
+        nested = post.get("images")
+        if not isinstance(nested, list):
+            continue
+        post_user = post.get("user")
+        for img in nested:
+            if not isinstance(img, dict):
+                continue
+            if not isinstance(img.get("id"), int):
+                continue
+            staged = dict(img)
+            # Inherit post-level context when the nested item lacks it.
+            staged.setdefault("postId", post.get("postId") or post.get("id"))
+            if not staged.get("user") and isinstance(post_user, dict):
+                staged["user"] = post_user
+            images.append(staged)
+    return images
+
+
+def _ensure_unrated_link(db: Session, img: CivitaiSearchImage) -> bool:
+    """Create the standalone unrated marker link for one image if missing.
+
+    Returns True when a link was created. Only creates when the image has
+    no link at all — if it already has one (from search or a previous
+    rating) the rating semantics win.
+    """
+    existing_link = (
+        db.query(CivitaiSearchImageLink)
+        .filter(CivitaiSearchImageLink.image_id == img.id)
+        .first()
+    )
+    if existing_link is not None:
+        return False
+    db.add(
+        CivitaiSearchImageLink(
+            image_id=img.id,
+            search_id=None,
+            rating=None,
+            is_excluded=False,
+        )
+    )
+    return True
+
+
 def _upsert_browsed_image(db: Session, item: dict[str, Any]) -> CivitaiSearchImage | None:
     """Insert or update a CivitaiSearchImage row from a feed item.
 
@@ -145,7 +206,17 @@ def _upsert_browsed_image(db: Session, item: dict[str, Any]) -> CivitaiSearchIma
     if img.uuid is None or not img.uuid:
         img.uuid = item.get("url")  # feed 'url' is the bare uuid/url-hash
     if img.blurhash is None or not img.blurhash:
-        img.blurhash = item.get("hash")
+        staged_hash = item.get("hash")
+        # CivitAI serves a CONSTANT placeholder hash for every video —
+        # storing it would make the "Identical" dedupe hide every video
+        # after the first. Leave video rows unhashed; the poster-frame
+        # hash service fills a real one when bytes are preserved.
+        from services.video_poster_hash import (
+            is_video_placeholder_hash,
+        )
+
+        if staged_hash and not is_video_placeholder_hash(staged_hash):
+            img.blurhash = staged_hash
     if img.file_name is None or not img.file_name:
         img.file_name = item.get("name")
     # Artist identity lives in a nested user object in browse feeds
@@ -193,20 +264,34 @@ def stage_harvested_feeds(
     from atelierai.civitai.response_archive import CivitaiResponseArchive
 
     archive = CivitaiResponseArchive()
-    feed_dir = archive.root / "latest" / "image.getInfinite"
-    if not feed_dir.is_dir():
+    # Two feed surfaces, one staging pass:
+    #   image.getInfinite               — image feeds (search, user images)
+    #   image.getImagesAsPostsInfinite  — post feeds (videos tab, post-style
+    #                                      galleries); items nest images
+    feed_sources = [
+        (archive.root / "latest" / "image.getInfinite", _decode_feed_items),
+        (
+            archive.root / "latest" / "image.getImagesAsPostsInfinite",
+            _decode_posts_feed_items,
+        ),
+    ]
+    if not any(src.is_dir() for src, _ in feed_sources):
         return {"ok": True, "files_staged": 0, "images_upserted": 0, "links_created": 0, "errors": []}
 
     with _STAGE_LOCK:
         staged_paths = set() if re_enrich else _load_staged_paths()
-        # Stage from ALL image.getInfinite captures — browser-harvested
-        # (harvested_*) AND direct-lane (trpc_*) records. Both contain
-        # browsable feed items; request-hash keying means identical inputs
-        # map to the same archive file, and fill-if-absent upserts keep
-        # richer existing data safe.
+        # Stage from ALL feed captures — browser-harvested (harvested_*)
+        # AND direct-lane (trpc_*) records. Both contain browsable feed
+        # items; request-hash keying means identical inputs map to the
+        # same archive file, and fill-if-absent upserts keep richer
+        # existing data safe.
         candidates = sorted(
-            set(feed_dir.rglob("harvested_*.json"))
-            | set(feed_dir.rglob("trpc_*.json"))
+            {
+                f
+                for src, _ in feed_sources
+                for f in set(src.rglob("harvested_*.json"))
+                | set(src.rglob("trpc_*.json"))
+            }
         )
         # NEWEST-FIRST processing: fresh browsing must stage immediately.
         # Alphabetical ordering starved new captures behind the untracked
@@ -224,6 +309,18 @@ def stage_harvested_feeds(
         images_already_reviewed = 0
         errors: list[str] = []
 
+        # CHUNKED COMMITS: one giant transaction for a 200-file batch
+        # holds SQLite's write lock for seconds (measured 5.7s / 12k
+        # upserts on the 2.4GB DB). WAL readers never block, but writers
+        # serialize — every concurrent /rate POST then waits the full
+        # busy_timeout (30s), and the browser's ~6-connection HTTP pool
+        # fills with those hanging requests (observed 2026-10-22 as the
+        # /status page freezing 15-30s during rating bursts). Committing
+        # every _COMMIT_CHUNK files bounds each lock hold to ~0.7s so
+        # rating writes interleave between chunks. Rollback only loses
+        # the current in-flight chunk, not the whole batch.
+        files_since_commit = 0
+
         for fp in files[:limit_files]:
             # Files are pre-filtered to untracked above; skip-guard kept for
             # safety if the staged set mutated mid-scan.
@@ -236,29 +333,22 @@ def stage_harvested_feeds(
                 errors.append(f"{fp.name}: {type(exc).__name__}")
                 continue
 
-            items = _decode_feed_items(record.get("response"))
+            # Posts-feed captures nest images inside post items; image feeds
+            # carry them flat. Pick the decoder by the file's parent dir.
+            decoder = (
+                _decode_posts_feed_items
+                if "getImagesAsPostsInfinite" in str(fp.parent)
+                else _decode_feed_items
+            )
+            items = decoder(record.get("response"))
             for item in items:
                 img = _upsert_browsed_image(db, item)
                 if img is None:
                     continue
                 images_upserted += 1
-                # Standalone unrated link (browse marker). Only create when
-                # the image has no link at all — if it already has one (from
-                # search or a previous rating) the rating semantics win.
-                existing_link = (
-                    db.query(CivitaiSearchImageLink)
-                    .filter(CivitaiSearchImageLink.image_id == img.id)
-                    .first()
-                )
-                if existing_link is None:
-                    db.add(
-                        CivitaiSearchImageLink(
-                            image_id=img.id,
-                            search_id=None,
-                            rating=None,
-                            is_excluded=False,
-                        )
-                    )
+                # Standalone unrated link (browse marker) — idempotent
+                # helper; only creates when no link exists at all.
+                if _ensure_unrated_link(db, img):
                     links_created += 1
                     images_new += 1
                 else:
@@ -266,6 +356,10 @@ def stage_harvested_feeds(
 
             staged_paths.add(rel)
             files_staged += 1
+            files_since_commit += 1
+            if files_since_commit >= _COMMIT_CHUNK:
+                db.commit()
+                files_since_commit = 0
 
         db.commit()
         _save_staged_paths(staged_paths)
@@ -278,4 +372,50 @@ def stage_harvested_feeds(
         "images_new": images_new,
         "images_already_reviewed": images_already_reviewed,
         "errors": errors,
+    }
+
+
+def backfill_unrated_links(db: Session, *, limit: int = 0) -> dict[str, Any]:
+    """Create unrated marker links for staged images that have none.
+
+    One-time repair for rows staged by an older stager (before unrated-link
+    creation existed): those images are upserted into
+    ``civitai_search_images`` but never got their standalone ``rating=NULL``
+    link, so they are invisible in the ``/rated?rating=unrated`` view even
+    though the capture was archived and "staged". The staged-files state
+    marks their archive files as processed, so the normal pass skips them
+    forever — this backfill closes the gap directly at the row level.
+
+    ``limit=0`` processes everything (default); a positive value caps the
+    number of images examined per call for chunked repair.
+    """
+    with _STAGE_LOCK:
+        missing = (
+            db.query(CivitaiSearchImage)
+            .outerjoin(
+                CivitaiSearchImageLink,
+                CivitaiSearchImageLink.image_id == CivitaiSearchImage.id,
+            )
+            .filter(CivitaiSearchImageLink.id.is_(None))
+        )
+        total_missing = missing.count()
+        rows = missing.limit(limit).all() if limit else missing.all()
+        links_created = 0
+        # Chunked commits (see stage_harvested_feeds): a full backfill can
+        # create tens of thousands of links — one transaction would hold
+        # the write lock long enough to stall /rate writes for seconds.
+        since_commit = 0
+        for img in rows:
+            if _ensure_unrated_link(db, img):
+                links_created += 1
+            since_commit += 1
+            if since_commit >= _COMMIT_CHUNK * 20:
+                db.commit()
+                since_commit = 0
+        db.commit()
+    return {
+        "ok": True,
+        "images_missing_links": total_missing,
+        "links_created": links_created,
+        "examined": len(rows),
     }

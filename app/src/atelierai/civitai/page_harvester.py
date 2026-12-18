@@ -24,6 +24,8 @@ Design notes:
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
+import functools
 import json
 import time
 from datetime import timedelta
@@ -283,6 +285,11 @@ class CivitaiPageHarvester:
         self._auto_task: asyncio.Task | None = None
         self._auto_interval: float = 30.0
         self._auto_stop = asyncio.Event()
+        # Dedicated pool for synchronous staging/archive work — isolated
+        # from the default (AnyIO) executor that serves sync endpoints.
+        self._staging_pool: concurrent.futures.ThreadPoolExecutor | None = None
+        # Janitor overlap guard (see _schedule_janitor_duties).
+        self._janitor_inflight: bool = False
         # Auto-scrape related posts: when an /images/{id} tab is seen, also
         # navigate a hidden tab to the image's POST page so the post's tRPC
         # burst (image.getInfinite?postId=) is captured and staged with full
@@ -300,6 +307,10 @@ class CivitaiPageHarvester:
         # and monotonic time of next permitted reload. Cleared on recovery.
         self._retry_backoff: dict[int, int] = {}
         self._retry_next: dict[int, float] = {}
+        # Pages already given their one-time pending-health recovery reload
+        # (see _should_close_page). Cleared on navigation/close so a fresh
+        # document gets a fresh recovery chance.
+        self._pending_reloaded: set[int] = set()
         # Failed-backfill attempts per image id (dead upstream assets). After
         # _BACKFILL_MAX_ATTEMPTS the id is quarantined — a permanent 404 must
         # not consume a self-heal slot (or spam the console) forever.
@@ -469,6 +480,11 @@ class CivitaiPageHarvester:
             url = (page.url or "").lower()
             if "civitai" not in url:
                 return
+            # NOTE: do not clear _pending_reloaded here — the recovery
+            # reload issued by _should_close_page also navigates, which
+            # would immediately re-arm the one-time guard into an
+            # infinite reload loop. The allowance is restored only when
+            # real traffic (ok/error health) is observed.
             # Belt and suspenders: the init script covers future navigations;
             # the live probe covers the current document if it wasn't armed.
             await self._arm_page_init_script(page)
@@ -532,7 +548,12 @@ class CivitaiPageHarvester:
                     if "civitai" not in url:
                         continue
                     try:
-                        result = await page.evaluate(self._PROBE_JS)
+                        # A probe is a STATUS read polled every 10s by the
+                        # Bridge Lab — a slow/wedged page must not stall the
+                        # whole endpoint. Bound each per-page CDP round-trip.
+                        result = await asyncio.wait_for(
+                            page.evaluate(self._PROBE_JS), timeout=5.0
+                        )
                         queued = int(result.get("queued") or 0)
                         health = self._page_health(result)
                         pages.append({
@@ -542,6 +563,11 @@ class CivitaiPageHarvester:
                             "health": health,
                             "api_status": result.get("apiLastStatus"),
                         })
+                        # Real traffic observed → restore the one-time
+                        # pending-recovery reload allowance for this page
+                        # (a future navigation may re-lose the wrapper).
+                        if health != "pending":
+                            self._pending_reloaded.discard(id(page))
                         # Activity = pending captures (real work), NOT mere
                         # visibility — stamping every poll made the idle-close
                         # window never elapse. New pages get an initial stamp
@@ -561,8 +587,14 @@ class CivitaiPageHarvester:
         except Exception as exc:  # noqa: BLE001 — fail-open
             return {"ok": False, "bridge": "probe-failed", "error": f"{type(exc).__name__}: {exc}"}
 
-        # Janitor duties ride the probe cycle AND the auto-drain tick.
-        await self._run_janitor_duties(bridge)
+        # Janitor duties must NEVER block the probe response: they perform
+        # page NAVIGATIONS (30s goto timeout each) and error retries — a
+        # status read awaited on them stalled harvest/status for 10s+ per
+        # poll while the bridge was busy (2026-10-14). The auto-drain tick
+        # (line ~1090) runs the same duties every 30s; the probe schedules
+        # a background pass with an overlap guard purely as self-heal
+        # coverage when the auto loop is not yet running.
+        self._schedule_janitor_duties(bridge)
         return {
             "ok": True,
             "pages": pages,
@@ -644,6 +676,25 @@ class CivitaiPageHarvester:
                 db.commit()
         except Exception:  # noqa: BLE001, S110 — fail-open
             pass
+
+    def _schedule_janitor_duties(self, bridge: Any) -> None:
+        """Fire-and-forget janitor pass; skips when one is already running."""
+        if self._janitor_inflight:
+            return
+        self._janitor_inflight = True
+
+        async def _run() -> None:
+            try:
+                await self._run_janitor_duties(bridge)
+            except Exception:  # noqa: BLE001, S110 — janitor is best-effort
+                pass
+            finally:
+                self._janitor_inflight = False
+
+        try:
+            asyncio.get_running_loop().create_task(_run())
+        except RuntimeError:  # no running loop — auto-drain tick will cover it
+            self._janitor_inflight = False
 
     async def _run_janitor_duties(self, bridge: Any) -> None:
         """Scrape + retry + idle-close duties (idempotent).
@@ -782,8 +833,39 @@ class CivitaiPageHarvester:
             if int(probe.get("queued") or 0) > 0:
                 self._page_last_active[id(page)] = now
                 return False
-            if self._page_health(probe) == "error":
+            health = self._page_health(probe)
+            if health == "error":
                 self._page_last_active[id(page)] = now
+                return False
+            # Real traffic observed → restore the one-time pending-recovery
+            # reload allowance (a future navigation may re-lose the wrapper).
+            if health != "pending":
+                self._pending_reloaded.discard(id(page))
+                return now - last >= self._auto_close_seconds
+            # A page that has never observed ANY API traffic (health
+            # "pending" — no ok, no error) must not be closed outright:
+            # the wrapper may have been installed after the page's
+            # initial tRPC burst (evaluate-after-load race), so closing
+            # it silently drops the capture — the exact miss observed
+            # with short auto-close windows. Instead, once the idle
+            # window elapses, reload it ONCE: the init script is armed
+            # by now, so the replayed burst is captured and beaconed.
+            # Still pending after the reload (genuinely traffic-free
+            # page) → closeable to avoid leaking the tab.
+            if health == "pending":
+                if now - last < self._auto_close_seconds:
+                    return False
+                if id(page) in self._pending_reloaded:
+                    return True
+                self._pending_reloaded.add(id(page))
+                try:
+                    await page.reload(wait_until="domcontentloaded")
+                    self._page_last_active[id(page)] = now
+                    self._auto_stats["pending_pages_reloaded"] = (
+                        self._auto_stats.get("pending_pages_reloaded", 0) + 1
+                    )
+                except Exception:  # noqa: BLE001 — page gone; closeable
+                    return True
                 return False
         except Exception:  # noqa: BLE001, S110 — page gone/unready
             pass
@@ -935,7 +1017,10 @@ class CivitaiPageHarvester:
                         # (e.g. page created before context arming).
                         await self._arm_page_init_script(page)
                         await page.evaluate(
-                            "((flag) => { window.__atelierai_harvest = window.__atelierai_harvest || { queue: [], apiOkAt: 0, apiErrAt: 0, apiLastStatus: null }; return flag; })",
+                            "((flag) => { window.__atelierai_harvest ="
+                            " window.__atelierai_harvest ||"
+                            " { queue: [], apiOkAt: 0, apiErrAt: 0,"
+                            " apiLastStatus: null }; return flag; })",
                             True,
                         )
                         # Evaluate the installer directly for immediate effect.
@@ -995,7 +1080,16 @@ class CivitaiPageHarvester:
         if browsed_image_ids:
             url_staged = await self._stage_browsed_image_ids(browsed_image_ids)
 
-        archived, archive_errors = self._archive_records(records, archive=archive)
+        # Archive writes are synchronous file I/O + JSON parsing per record
+        # — offloaded AND isolated: the DEFAULT executor is the same AnyIO
+        # threadpool that serves every sync endpoint, so a large drained
+        # batch there starved /rated (review aborts). The dedicated staging
+        # pool keeps request serving responsive (2026-10-14 incident).
+        loop = asyncio.get_running_loop()
+        archived, archive_errors = await loop.run_in_executor(
+            self._staging_executor(),
+            functools.partial(self._archive_records, records, archive=archive),
+        )
         return {
             "ok": True,
             "drained": len(records),
@@ -1083,14 +1177,26 @@ class CivitaiPageHarvester:
     async def _stage_new_captures(self) -> dict[str, Any] | None:
         """Run the browsed stager; return counts or None when unavailable."""
         result: dict[str, Any] | None = None
-        try:
-            from database import SessionLocal
-            from services.browsed_stager import stage_harvested_feeds
 
-            with SessionLocal() as db:
-                result = stage_harvested_feeds(db)
-        except Exception as exc:  # noqa: BLE001 — staging is best-effort
-            result = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        def _stage() -> dict[str, Any] | None:
+            # stage_harvested_feeds does file I/O (rglob over the whole
+            # feed archive), JSON parsing, and per-item DB queries for up
+            # to 200 files — strictly blocking work that must never run on
+            # the event loop (each 30s tick froze ALL request processing
+            # for the batch duration; observed 2026-10-14 as status-page
+            # lag + review fetch aborts while the bridge was draining).
+            try:
+                from database import SessionLocal
+                from services.browsed_stager import stage_harvested_feeds
+
+                with SessionLocal() as db:
+                    return stage_harvested_feeds(db)
+            except Exception as exc:  # noqa: BLE001 — staging is best-effort
+                return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+        result = await asyncio.get_running_loop().run_in_executor(
+            self._staging_executor(), _stage
+        )
 
         # Self-heal pass: backfill a bounded number of stuck bare rows
         # (URL-staged images whose tabs closed before metadata arrived).
@@ -1371,6 +1477,22 @@ class CivitaiPageHarvester:
         self._auto_stop.clear()
         self._auto_task = asyncio.get_running_loop().create_task(self._auto_loop())
         return {"ok": True, "already_running": False, "stats": dict(self._auto_stats)}
+
+    _STAGING_WORKERS = 1
+
+    def _staging_executor(self) -> concurrent.futures.Executor:
+        """Lazily build the dedicated staging executor (single worker).
+
+        One worker: staging is stateful (staged-files state + fill-if-absent
+        upserts) so batches must stay serialized; isolation is what matters,
+        not parallelism.
+        """
+        if self._staging_pool is None:
+            self._staging_pool = concurrent.futures.ThreadPoolExecutor(
+                max_workers=self._STAGING_WORKERS,
+                thread_name_prefix="harvest-stage",
+            )
+        return self._staging_pool
 
     def stop_auto(self) -> dict[str, Any]:
         """Stop the auto-drain loop (drains are best-effort flushed)."""

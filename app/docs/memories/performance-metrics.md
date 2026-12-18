@@ -2,6 +2,19 @@
 
 ## Design Decisions
 
+### Runtime health diagnostics (2026-10)
+`/livez` is process/event-loop liveness only and must not touch the database.
+`/readyz` consumes the cached result of the isolated read-only DB observer;
+`/healthz` retains its legacy database-dependent response. `/api/utilities/status`
+and `/api/utilities/diagnostics` read in-memory snapshots only. Slow operations,
+active requests, and recent SQLite lock observations are bounded and reset on
+restart. Lock/error detail excludes bind values and raw exception text. A
+successful SQLite read does not prove writes are uncontended (especially under
+WAL); report observed contention, not inferred lock ownership. CivitAI/CDN
+backoffs degrade those capabilities but do not make the app globally unready.
+Use `/livez` for Docker liveness and reserve durable time-series/Grafana storage
+for a future Prometheus/OpenMetrics or InfluxDB phase.
+
 ### Shared perf module: `backend/utils/perf_metrics.py`
 One module serves both startup reporting and runtime instrumentation:
 - `StartupTimer` (`startup_timer` singleton): named steps via `measure()` context manager / `step()`; `snapshot()` returns JSON-safe payload (also served by `GET /api/utilities/startup-metrics`); `report()` renders console tables.

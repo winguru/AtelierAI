@@ -142,6 +142,9 @@
           <tr><td>Auto-drain</td><td class="mono" id="kv-auto-state">—</td></tr>
           <tr><td>Loop totals</td><td class="mono" id="kv-auto-totals">—</td></tr>
           <tr><td>Last tick</td><td class="mono" id="kv-auto-last">—</td></tr>
+          <tr><td>Archive activity</td><td class="mono" id="kv-harvest-activity">—</td></tr>
+          <tr><td>Feed captures (1h)</td><td class="mono" id="kv-harvest-feeds">—</td></tr>
+          <tr><td>Unrated staged</td><td class="mono" id="kv-harvest-unrated">—</td></tr>
         </table>
         <div style="margin-top:10px;">
           <strong>Wrapped pages</strong>
@@ -343,6 +346,24 @@
           }
         }
       } catch (e) { /* best-effort */ }
+      try {
+        const a = await api('harvest/activity');
+        const newest = a.newest_capture_age_seconds;
+        const newestTxt = newest == null ? 'no captures yet'
+          : newest < 90 ? `${Math.round(newest)}s ago 🟢`
+          : newest < 3600 ? `${Math.round(newest / 60)}m ago 🟡`
+          : `${Math.round(newest / 3600)}h ago 🔴`;
+        $('kv-harvest-activity').textContent = `newest capture ${newestTxt}`;
+        const feeds = a.captures_last_1h_by_endpoint || {};
+        const feedTxt = Object.entries(feeds)
+          .filter(([ep]) => ep.includes('Infinite'))
+          .map(([ep, n]) => `${ep.replace('image.', '').replace('Infinite', '')}×${n}`)
+          .join(' · ');
+        $('kv-harvest-feeds').textContent = (a.feed_captures_last_1h || 0) === 0
+          ? '0 — browse a feed to see captures land 🟡'
+          : (feedTxt || `${a.feed_captures_last_1h} 🟢`);
+        $('kv-harvest-unrated').textContent = `${a.unrated_staged_total ?? 0} images in review`;
+      } catch (e) { /* best-effort */ }
     }
 
     $('btn-harvest-auto-start').onclick = async () => {
@@ -390,5 +411,6 @@
     refreshAuto();
     setInterval(refreshAuto, 10000);
   </script>
+  <script src="/frontend/js/shared/backend-health.js"></script>
 </body>
 </html>

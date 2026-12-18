@@ -44,7 +44,7 @@ RUN chmod +x /workspace/start.sh /workspace/app/entrypoint.sh && \
 
 ENV ATELIER_APP_ROOT=/workspace/app
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=5 CMD curl -fsS http://127.0.0.1:8000/healthz || exit 1
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=5 CMD curl --max-time 3 -fsS http://127.0.0.1:8000/livez || exit 1
 
 ENTRYPOINT ["/workspace/app/entrypoint.sh"]
 CMD ["/workspace/start.sh"]

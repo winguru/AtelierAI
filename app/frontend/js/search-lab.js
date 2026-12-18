@@ -2778,7 +2778,12 @@
         params.set('artists', [...state.reviewSelectedArtists].join(','));
       }
 
-      const res = await fetchWithTimeout(`${API_RATED}?${params}`);
+      // Review loads read LOCAL data (no wire fetch) but can queue behind
+      // media/preserve traffic in the browser's ~6-connection HTTP/1.1 pool
+      // during bridge drains. A 30s abort here killed unrated review during
+      // legitimate saturation (2026-10-14); 90s rides it out — the backend
+      // serves /rated in <3s once a connection is available.
+      const res = await fetchWithTimeout(`${API_RATED}?${params}`, {}, 90000);
       if (!res.ok) {
         const errData = await res.json().catch(() => null);
         throw new Error(errData?.detail || `HTTP ${res.status}`);
@@ -2796,7 +2801,17 @@
       // badges render correctly on first paint.
       if (data.ratings) {
         for (const [cid, r] of Object.entries(data.ratings)) {
-          state.imageRatings.set(parseInt(cid, 10), r);
+          const id = parseInt(cid, 10);
+          // The unrated view returns rating=null for every hit. A page
+          // response computed while rating POSTs were still in flight
+          // includes images the user JUST rated — merging those nulls
+          // clobbers the optimistic session rating, so keeps look
+          // unrated again when navigating back (observed 2026-10: fast
+          // z-key review + auto-load appends). Never let a null from a
+          // page response overwrite a rating made this session; there is
+          // no un-rate flow, so null only ever means "stale page view".
+          if (r == null && state.imageRatings.has(id)) continue;
+          state.imageRatings.set(id, r);
         }
       }
 

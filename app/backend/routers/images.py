@@ -29,6 +29,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session, joinedload
 
 from database import get_db
+from services.health_monitor import health_monitor
 from models import (
     Artist,
     ImageCollectionMembership,
@@ -648,6 +649,7 @@ def delete_image_file(file_hash: str, db: Session = Depends(get_db)):
             db.commit()
             break
         except OperationalError as e:
+            health_monitor.record_database_statement("COMMIT", 0.0, e)
             db.rollback()
             locked_error = (
                 "database is locked" in str(e).lower()

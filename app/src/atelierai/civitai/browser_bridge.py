@@ -139,6 +139,28 @@ class CivitaiBrowserBridge:
         except Exception:  # noqa: BLE001
             return 30000
 
+    def _connect_timeout_s(self) -> float:
+        """Ceiling for acquiring the bridge lock + establishing the CDP link.
+
+        Every bridge entry point funnels through ``_ensure_connected``, which
+        holds ``self._lock`` across ``playwright.start()`` and
+        ``connect_over_cdp()``. When the sidecar wedges mid-handshake those
+        awaits hang FOREVER while holding the lock — and ``disconnect()``
+        (the manual recovery path) needs the SAME lock, so recovery deadlocks
+        too (observed 2026-10-09: 14 harvest/status pollers + refresh-session
+        + harvest/install + disconnect all stuck for minutes behind one
+        wedged connect). Bounding these waits makes every endpoint fail open
+        within seconds and leaves the lock releasable.
+        """
+        try:
+            import atelierai.config as app_config
+
+            return float(
+                getattr(app_config, "BROWSER_BRIDGE_CONNECT_TIMEOUT", 10.0)
+            )
+        except Exception:  # noqa: BLE001
+            return 10.0
+
     def _fetch_timeout_s(self) -> float:
         """Server-side ceiling for one in-page fetch (evaluate guard)."""
         try:
@@ -197,42 +219,56 @@ class CivitaiBrowserBridge:
         if self._browser is not None and self._browser.is_connected():
             return True
 
-        async with self._lock:
-            # Double-check after acquiring the lock.
-            if self._browser is not None and self._browser.is_connected():
-                return True
+        try:
+            async with asyncio.timeout(self._connect_timeout_s()):
+                async with self._lock:
+                    return await self._ensure_connected_locked()
+        except TimeoutError:
+            self._state.connected = False
+            self._state.last_error = (
+                f"bridge connect timed out after {self._connect_timeout_s():.0f}s "
+                "(sidecar unresponsive — try disconnect, then restart the "
+                "chrome-sidecar if it persists)"
+            )
+            return False
 
-            # A non-None but disconnected browser means the transport died
-            # (sidecar restart). Reset fully so we rebuild both the playwright
-            # runtime and the CDP connection — reusing the dead runtime keeps
-            # hitting 'handler is closed'.
-            if self._browser is not None or self._playwright is not None:
-                await self._reset_connection_locked()
+    async def _ensure_connected_locked(self) -> bool:
+        """Connect while the caller holds ``self._lock`` (bounded by caller)."""
+        # Double-check after acquiring the lock.
+        if self._browser is not None and self._browser.is_connected():
+            return True
 
-            cdp_url = self._resolve_cdp_url()
-            connect_url = self._connectable_cdp_url()
-            try:
-                from playwright.async_api import async_playwright
+        # A non-None but disconnected browser means the transport died
+        # (sidecar restart). Reset fully so we rebuild both the playwright
+        # runtime and the CDP connection — reusing the dead runtime keeps
+        # hitting 'handler is closed'.
+        if self._browser is not None or self._playwright is not None:
+            await self._reset_connection_locked()
 
-                if self._playwright is None:
-                    self._playwright = await async_playwright().start()
-                self._browser = await self._playwright.chromium.connect_over_cdp(
-                    connect_url
-                )
-                self._state.connected = True
-                self._state.cdp_url = cdp_url
-                self._state.connect_url = connect_url
-                self._state.browser_version = self._browser.version
-                self._state.last_error = ""
-                self._state.last_connected_at = time.time()
-                return True
-            except Exception as exc:  # noqa: BLE001 — fail-open contract
-                self._state.connected = False
-                self._state.last_error = f"{type(exc).__name__}: {exc}"
-                # Failed connect with a half-started runtime — reset so the
-                # next attempt starts clean instead of stacking dead state.
-                await self._reset_connection_locked()
-                return False
+        cdp_url = self._resolve_cdp_url()
+        connect_url = self._connectable_cdp_url()
+        try:
+            from playwright.async_api import async_playwright
+
+            if self._playwright is None:
+                self._playwright = await async_playwright().start()
+            self._browser = await self._playwright.chromium.connect_over_cdp(
+                connect_url
+            )
+            self._state.connected = True
+            self._state.cdp_url = cdp_url
+            self._state.connect_url = connect_url
+            self._state.browser_version = self._browser.version
+            self._state.last_error = ""
+            self._state.last_connected_at = time.time()
+            return True
+        except Exception as exc:  # noqa: BLE001 — fail-open contract
+            self._state.connected = False
+            self._state.last_error = f"{type(exc).__name__}: {exc}"
+            # Failed connect with a half-started runtime — reset so the
+            # next attempt starts clean instead of stacking dead state.
+            await self._reset_connection_locked()
+            return False
 
     async def _reset_connection_locked(self) -> None:
         """Tear down browser + playwright runtime (caller holds the lock)."""
@@ -250,20 +286,26 @@ class CivitaiBrowserBridge:
             self._playwright = None
 
     async def disconnect(self) -> None:
-        """Close the CDP connection (the sidecar browser keeps running)."""
-        async with self._lock:
-            if self._browser is not None:
-                try:
-                    await self._browser.close()
-                except Exception:  # noqa: BLE001, S110 — best-effort teardown
-                    pass
-                self._browser = None
-            if self._playwright is not None:
-                try:
-                    await self._playwright.stop()
-                except Exception:  # noqa: BLE001, S110 — best-effort teardown
-                    pass
-                self._playwright = None
+        """Close the CDP connection (the sidecar browser keeps running).
+
+        MUST stay always-available: this is the recovery path when the
+        sidecar wedges. It therefore (a) never waits on ``_ensure_connected``
+        and (b) bounds its own teardown so a hung ``close()``/``stop()``
+        cannot turn the recovery button into another stuck endpoint
+        (observed 2026-10-09: disconnect queued 1m17s behind a wedged
+        connect holding the same lock).
+        """
+        try:
+            async with asyncio.timeout(self._connect_timeout_s()):
+                async with self._lock:
+                    await self._reset_connection_locked()
+        except TimeoutError:
+            # Teardown stalled — drop the references anyway so subsequent
+            # connects start clean; the abandoned transport's thread dies
+            # with its event loop when playwright is garbage-collected.
+            self._browser = None
+            self._playwright = None
+        self._state.connected = False
 
     async def status(self) -> dict[str, Any]:
         """Return a connectivity + activity snapshot for status endpoints."""
@@ -271,12 +313,13 @@ class CivitaiBrowserBridge:
         pages: list[str] = []
         if self._browser is not None and self._browser.is_connected():
             try:
-                for ctx in self._browser.contexts:
-                    for page in ctx.pages:
-                        url = page.url or ""
-                        if url and not url.startswith(("chrome", "about", "devtools")):
-                            pages.append(url)
-            except Exception:  # noqa: BLE001 — snapshot is best-effort
+                async with asyncio.timeout(self._connect_timeout_s()):
+                    for ctx in self._browser.contexts:
+                        for page in ctx.pages:
+                            url = page.url or ""
+                            if url and not url.startswith(("chrome", "about", "devtools")):
+                                pages.append(url)
+            except (TimeoutError, Exception):  # noqa: BLE001 — snapshot is best-effort
                 pages = []
         return {
             "connected": self._state.connected,
@@ -312,7 +355,11 @@ class CivitaiBrowserBridge:
             ctx = self._browser.contexts[0] if self._browser.contexts else None
             if ctx is None:
                 return None
-            page = await ctx.new_page()
+            # new_page on a wedged transport can hang like every other CDP
+            # round-trip — bound it with the connect ceiling.
+            page = await asyncio.wait_for(
+                ctx.new_page(), timeout=self._connect_timeout_s()
+            )
             try:
                 await page.goto(
                     self._web_base_url(),
@@ -396,7 +443,26 @@ class CivitaiBrowserBridge:
                     "error": "No usable civitai page context available"}
 
         try:
-            result = await page.evaluate(self._FETCH_BINARY_JS, {"url": url})
+            # Timeout-guard the evaluate exactly like fetch(): a wedged
+            # page context otherwise hangs the caller FOREVER (the in-page
+            # fetch has no AbortSignal). fetch() got this guard 2026-10-07;
+            # fetch_binary is the preserve-media lane and needs it at least
+            # as much (observed 2026-10-08: six preserve-via-bridge requests
+            # in flight ~950s, each pinning a request slot + connection).
+            result = await asyncio.wait_for(
+                page.evaluate(self._FETCH_BINARY_JS, {"url": url}),
+                timeout=self._fetch_timeout_s(),
+            )
+        except asyncio.TimeoutError:
+            return {
+                "ok": False,
+                "bridge": "evaluate-timeout",
+                "error": (
+                    f"in-page binary fetch exceeded {self._fetch_timeout_s():.0f}s "
+                    "(page context likely wedged — reconnect the bridge)"
+                ),
+                "elapsed_seconds": round(time.time() - started, 3),
+            }
         except Exception as exc:  # noqa: BLE001 — fail-open contract
             return {"ok": False, "bridge": "evaluate-failed",
                     "error": f"{type(exc).__name__}: {exc}"}
@@ -559,7 +625,7 @@ class CivitaiBrowserBridge:
                 "via": "browser-bridge",
             }
 
-    _COOKIE_NAMES = ("__Secure-civ-token", "__Secure-civitai-token")
+    _COOKIE_NAMES = ("__Host-civ-token", "__Secure-civ-token", "__Secure-civitai-token")
 
     async def _find_session_cookie(self) -> dict[str, Any] | None:
         """Return the freshest civitai session cookie across sidecar contexts."""
@@ -587,7 +653,7 @@ class CivitaiBrowserBridge:
 
         Reads the browser context's cookie jar (Playwright exposes httpOnly
         cookies that ``document.cookie`` cannot see) for the configured base
-        domain, then pushes the freshest ``__Secure-civ-token`` (or legacy
+        domain, then pushes the freshest ``__Host-civ-token`` (or legacy
         names) into the CivitaiAPI singleton via ``update_session_cookie`` —
         which also persists it to the session cache file.
 

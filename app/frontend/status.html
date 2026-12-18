@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>System Status | AtelierAI</title>
+  <link rel="icon" type="image/svg+xml" href="/frontend/favicon.svg">
+  <link rel="stylesheet" href="/frontend/css/style.css">
+  <link rel="stylesheet" href="/frontend/css/shared-ui.css">
+  <link rel="stylesheet" href="/frontend/css/backend-health.css">
+  <link rel="stylesheet" href="/frontend/css/status.css">
+</head>
+<body>
+  <div class="app-shell status-shell">
+    <header class="app-header">
+      <div>
+        <div class="brand-mark"><span class="brand-text">Atelier<span class="brand-accent">AI</span></span></div>
+        <h1>System Status</h1>
+      </div>
+      <div class="header-actions">
+        <label class="toggle-wrap header-toggle-wrap" for="theme-toggle">
+          <input id="theme-toggle" type="checkbox">
+          <span>Dark mode</span>
+        </label>
+        <a class="btn ghost" href="/">Gallery</a>
+        <button id="status-refresh" class="btn ghost" type="button">Refresh</button>
+      </div>
+    </header>
+    <main class="status-main">
+      <section class="status-summary" aria-labelledby="status-summary-title">
+        <div>
+          <p class="status-eyebrow">LIVE SNAPSHOT</p>
+          <h2 id="status-summary-title">Service overview</h2>
+        </div>
+        <div id="status-overall" class="status-overall" data-state="loading" role="status" aria-live="polite">Loading status</div>
+        <p id="status-sampled" class="status-sampled">Waiting for first sample</p>
+      </section>
+
+      <section class="status-section" aria-labelledby="components-title">
+        <div class="status-section-heading">
+          <h2 id="components-title">Components</h2>
+          <span id="process-uptime" class="status-muted">Process details pending</span>
+        </div>
+        <div id="component-grid" class="component-grid" aria-live="polite"></div>
+      </section>
+
+      <section class="status-section" aria-labelledby="work-title">
+        <div class="status-section-heading">
+          <h2 id="work-title">Requests and work queues</h2>
+          <span id="request-summary" class="status-muted">No sample yet</span>
+        </div>
+        <div id="task-managers" class="task-manager-list"></div>
+        <div id="active-requests" class="active-request-list"></div>
+      </section>
+
+      <section class="status-section" aria-labelledby="slow-title">
+        <div class="status-section-heading">
+          <h2 id="slow-title">Slow operations</h2>
+          <span class="status-muted">Process-local aggregates; reset on restart</span>
+        </div>
+        <div class="table-scroll">
+          <table>
+            <thead><tr><th scope="col">Operation</th><th scope="col">Calls</th><th scope="col">Mean</th><th scope="col">Maximum</th><th scope="col">Total</th></tr></thead>
+            <tbody id="operations-body"><tr><td colspan="5">Waiting for measurements</td></tr></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="status-section" aria-labelledby="startup-title">
+        <div class="status-section-heading">
+          <h2 id="startup-title">Startup phases</h2>
+          <span class="status-muted">Most recent process start</span>
+        </div>
+        <div class="table-scroll">
+          <table>
+            <thead><tr><th scope="col">Phase</th><th scope="col">Duration</th></tr></thead>
+            <tbody id="startup-body"><tr><td colspan="2">Loading startup measurements</td></tr></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="status-section" aria-labelledby="events-title">
+        <div class="status-section-heading">
+          <h2 id="events-title">Recent slow and failed events</h2>
+          <span id="instrumentation-note" class="status-muted">Bounded in-memory history</span>
+        </div>
+        <div class="table-scroll">
+          <table>
+            <thead><tr><th scope="col">Time</th><th scope="col">Area</th><th scope="col">Operation</th><th scope="col">Duration</th><th scope="col">Result</th></tr></thead>
+            <tbody id="events-body"><tr><td colspan="5">No slow or failed events recorded</td></tr></tbody>
+          </table>
+        </div>
+      </section>
+      <p id="status-error" class="status-error" role="status" hidden></p>
+    </main>
+  </div>
+  <script src="/frontend/js/shared/preferences.js"></script>
+  <script src="/frontend/js/shared/backend-health.js"></script>
+  <script src="/frontend/js/status.js" defer></script>
+</body>
+</html>

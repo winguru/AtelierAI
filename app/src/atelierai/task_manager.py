@@ -164,9 +164,10 @@ class BackgroundTaskManager:
     def __init__(self, max_workers: int = 4, retain_completed: int = 120):
         self._lock = threading.RLock()
         self._tasks: Dict[str, _TaskRecord] = {}
+        self._max_workers = max(1, int(max_workers))
         self._retain_completed = max(10, int(retain_completed))
         self._executor = ThreadPoolExecutor(
-            max_workers=max_workers, thread_name_prefix="atelier-task"
+            max_workers=self._max_workers, thread_name_prefix="atelier-task"
         )
 
     def create_task(
@@ -219,6 +220,40 @@ class BackgroundTaskManager:
                 reverse=True,
             )[: max(1, int(limit))]
             return [record.to_dict() for record in records]
+
+    def metrics_snapshot(self) -> dict[str, Any]:
+        """Return task counts and bounded active-task ages without payloads."""
+        now = _utc_now()
+        with self._lock:
+            counts: dict[str, int] = {}
+            active = []
+            for record in self._tasks.values():
+                counts[record.status] = counts.get(record.status, 0) + 1
+                if record.status not in {"queued", "running"}:
+                    continue
+                anchor = record.started_at or record.created_at
+                active.append(
+                    {
+                        "kind": record.kind[:64],
+                        "status": record.status,
+                        "age_s": round(max(0.0, (now - anchor).total_seconds()), 1),
+                        "since_update_s": round(
+                            max(0.0, (now - record.updated_at).total_seconds()), 1
+                        ),
+                        "progress_current": record.progress_current,
+                        "progress_total": record.progress_total,
+                    }
+                )
+            active.sort(key=lambda task: task["age_s"], reverse=True)
+            return {
+                "workers": self._max_workers,
+                "queued": counts.get("queued", 0),
+                "running": counts.get("running", 0),
+                "completed": counts.get("completed", 0),
+                "failed": counts.get("failed", 0),
+                "cancelled": counts.get("cancelled", 0),
+                "active_tasks": active[:25],
+            }
 
     def get_task(self, task_id: str) -> dict[str, Any]:
         with self._lock:

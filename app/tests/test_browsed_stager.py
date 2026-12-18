@@ -287,3 +287,88 @@ class TestStageHarvestedFeeds:
             .all()
         )
         assert len(links) == 1 and links[0].rating == "keep"
+
+
+class TestBackfillUnratedLinks:
+    """Repair for rows staged by an older stager (no unrated markers)."""
+
+    def test_creates_missing_links(self, db_session) -> None:
+        """Staged-but-unlinked images get unrated markers and become
+        visible in the /rated?rating=unrated view."""
+        from models import CivitaiSearchImageLink
+        from services.browsed_stager import (
+            _upsert_browsed_image,
+            backfill_unrated_links,
+        )
+
+        a = _upsert_browsed_image(db_session, ITEM_A)
+        b = _upsert_browsed_image(db_session, ITEM_B)
+        db_session.commit()
+        assert a is not None and b is not None
+
+        out = backfill_unrated_links(db_session)
+        assert out["ok"] is True
+        assert out["links_created"] == 2
+        assert out["images_missing_links"] == 2
+        for img in (a, b):
+            link = (
+                db_session.query(CivitaiSearchImageLink)
+                .filter(CivitaiSearchImageLink.image_id == img.id)
+                .one()
+            )
+            assert link.rating is None
+            assert link.search_id is None
+
+    def test_idempotent_rerun(self, db_session) -> None:
+        from services.browsed_stager import (
+            _upsert_browsed_image,
+            backfill_unrated_links,
+        )
+
+        _upsert_browsed_image(db_session, ITEM_A)
+        db_session.commit()
+        first = backfill_unrated_links(db_session)
+        assert first["links_created"] == 1
+        second = backfill_unrated_links(db_session)
+        assert second["links_created"] == 0
+        assert second["images_missing_links"] == 0
+
+    def test_never_touches_rated_images(self, db_session) -> None:
+        """Images that already have rating links keep their semantics."""
+        from models import CivitaiSearchImageLink
+        from services.browsed_stager import (
+            _upsert_browsed_image,
+            backfill_unrated_links,
+        )
+
+        img = _upsert_browsed_image(db_session, ITEM_A)
+        db_session.add(
+            CivitaiSearchImageLink(
+                image_id=img.id, search_id=None, rating="skip", is_excluded=False
+            )
+        )
+        db_session.commit()
+        out = backfill_unrated_links(db_session)
+        assert out["links_created"] == 0
+        links = (
+            db_session.query(CivitaiSearchImageLink)
+            .filter(CivitaiSearchImageLink.image_id == img.id)
+            .all()
+        )
+        assert len(links) == 1 and links[0].rating == "skip"
+
+    def test_respects_limit(self, db_session) -> None:
+        from services.browsed_stager import (
+            _upsert_browsed_image,
+            backfill_unrated_links,
+        )
+
+        _upsert_browsed_image(db_session, ITEM_A)
+        _upsert_browsed_image(db_session, ITEM_B)
+        db_session.commit()
+        out = backfill_unrated_links(db_session, limit=1)
+        assert out["links_created"] == 1
+        assert out["examined"] == 1
+        # second call repairs the remainder
+        out2 = backfill_unrated_links(db_session)
+        assert out2["links_created"] == 1

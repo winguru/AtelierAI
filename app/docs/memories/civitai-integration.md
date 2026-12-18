@@ -2,6 +2,88 @@
 
 ## Design Decisions
 
+### Session cookie renamed → `__Host-civ-token` (2026-12-15)
+CivitAI renamed the browser session cookie again: `__Secure-civitai-token`
+(pre-mid-2026) → `__Secure-civ-token` (mid-2026) → **`__Host-civ-token`**
+(late 2026). A new `__Host-civ-device` cookie appears alongside it —
+purpose unconfirmed (likely fingerprinting for CDN activity); **not** an
+auth cookie and not needed for tRPC/REST API calls. `__Host-` prefixes
+require `Secure`, no `Domain` attribute, path `/` — server-side we only
+need to send `name=value` in the `Cookie` header, which still works.
+
+**Strategy: send all known names in the `Cookie` header** (newest first),
+and accept all known names when extracting cookies from a browser context,
+so whichever the server currently honors authenticates us. Updated sites:
+`civitai_api._get_headers`, `civitai_auth._validate_token_with_civitai`
++ `_extract_session_token` (preferred set), `civitai_search._trpc_search`,
+`browser_bridge._COOKIE_NAMES`. Token cache file `.civitai_session` stores
+only the value — name-agnostic, no change needed.
+
+Could not live-verify server acceptance (cached token expired; all names
+401 with an expired token). Users must re-paste a fresh cookie via the
+frontend auth panel or `/civitai/auth/cookie`.
+
+### Verified via live cookie-swap experiments (2026-12-15)
+Signed into civitai.red in the integrated browser; used CDP
+`Network.setCookie`/`deleteCookies` to swap cookie names on the live
+session and tested `collection.getAllUser` in-page:
+- `__Host-civ-token` (exact name) → **200 AUTHENTICATED**
+- `__Host-civi-token` (wrong spelling) → 401
+- `__Secure-civ-token` / `__Secure-civitai-token` (legacy) → 401 — legacy
+  names are DEAD, do not rely on them as fallbacks for auth
+- token WITHOUT `__Host-civ-device` → 200 (device cookie NOT required)
+- all-four-names combo (server's current strategy) → 200
+
+**Root cause of the 2026-12-15 auth failures**: a spelling error — the
+codebase sent `__Host-civi-token` (from a typo'd report) while the real
+cookie is `__Host-civ-token`. Fixed via repo-wide sed across 18 files.
+
+### 401 message flavor depends on the Referer header — NOT token validity
+Disproven earlier theory (kept here as a warning): it was believed that
+garbage tokens get `"Please use the public API instead"` while genuine
+dead tokens get bare `"UNAUTHORIZED"`. Bisecting headers proved the
+message flavor is controlled ONLY by whether a browser-like `Referer`
+header is present — every invalid token gets bare `UNAUTHORIZED` with
+`Referer` set. Never use the 401 body message to infer token state.
+`_validate_token_with_civitai` decodes the JWT `exp` claim
+(`_decode_jwt_exp` / `_describe_token_age` — diagnostics only, never auth
+decisions) and includes the expiry date + re-copy guidance in the 401
+message. JWE-format tokens (5 segments) can't be decoded locally → no
+age hint, message falls back to the generic explanation.
+
+### Collection pagination stopped after page 1 (2026-12-15)
+**Symptom**: Sync Lab showed only 100 items for large collections (e.g.
+10842247 "Anime Images" actually has 522).
+**Root cause**: `CivitaiPrivateScraper._make_collection_request` used
+`_make_raw_request` directly (bypassing `_make_request`'s unwrapping) and
+assumed the response came back pre-unwrapped — `data.get("nextCursor")`
+read the TOP level of the still-wrapped envelope → always None → the
+pagination loop broke after page 1. Live probing (2026-12-15) showed
+`image.getInfinite` collection pages now return the standard superjson
+object shape: page lives at `result.data.json` (items + nextCursor).
+**Fix**: unwrap exactly as `_make_request` does — `result.data.json`
+(object shape) → page dict; `result.data` as str → flat-array deserializer;
+raw str response → re-wrap then deserialize. Cache rows keep the unwrapped
+page dict (`_normalize_collection_page` already handled both shapes).
+**Pagination facts verified live**: 100 items/page; `nextCursor` is an INT
+(93510183-style image id), passed verbatim in `json.cursor`; `nextCursor:
+-1` means end. Multi-name cookie strategy + correct `__Host-civ-token`
+spelling authenticate the feed.
+**Test suite repairs (same session)**:
+`tests/test_civitai_collection_empty_diagnostics.py` — 5 tests were broken
+pre-existing (mock drift, NOT from this fix): mocks lacked
+`get_cached_or_fetch`/`_record_to_db_cache` (cache support added to
+`_make_collection_request` without updating mocks) and called the
+staticmethod `_deserialize_trpc_flat_array` with a stale 2-arg form
+`(None, response)` — now 1-arg `(response)`. Fixed with
+`use_cache=False` + added mock attrs → all 59 pass.
+NOTE: `tests/test_stealth.py` calls `exit(1)` at import when
+playwright-stealth is unavailable — it kills pytest collection of any -k
+run that includes it; `--ignore=tests/test_stealth.py` required. Many
+`tests/test_*pagination*`/`test_both_collections` etc. are old one-off
+live-API scripts that error at collection (pre-existing; they lack mocks
+and hit the network at import).
+
 ### Enrichment fails open
 CivitAI enrichment should fail open (warn and continue) so uploads/scans are not blocked by API errors or missing data.
 
@@ -69,6 +151,10 @@ via `atelierai.civitai.transport_log` (buffered daemon-thread writer; flush at
   [--json] [--date YYYY-MM-DD] [--last N] [--log-dir PATH]` — latency
   percentiles, outcome counts, rpm-at-dispatch correlation, rate-limit events.
 - Log dirs are gitignored via `image_resources/` rules.
+- When running inside the API process, the transport completion hook also emits
+  bounded in-memory request-duration and queue-wait samples to the runtime
+  diagnostics monitor. This is best-effort and must not delay/fail the request;
+  durable history remains in the existing transport logs, not the health API.
 
 ### 503 analysis findings (2026-09-05/06 transport logs)
 - `rpm_at_dispatch` is a **GLOBAL** rpm (all types combined), not CDN-local —
@@ -156,6 +242,175 @@ via `atelierai.civitai.transport_log` (buffered daemon-thread writer; flush at
   — class-level monkeypatches get clobbered by suite-mate singleton
   initialization.
 
+### Harvest observability + posts-feed staging (2026-10-20)
+- **"Missed while scrolling fast" root cause**: the videos feed
+  (`/user/*/videos`, post-style galleries) uses
+  `image.getImagesAsPostsInfinite`, which the browsed stager did NOT
+  read — captures archived but never staged into review. An older stager
+  had also marked those files "staged" without decoding them, so a
+  `re_enrich=True` pass was needed to recover them (2,689 videos staged).
+- `browsed_stager` now stages BOTH feed surfaces:
+  `image.getInfinite` (flat items) and `image.getImagesAsPostsInfinite`
+  (`_decode_posts_feed_items` flattens post→images, inheriting
+  postId/user). Decoder is picked by the capture's parent dir.
+- **`GET /api/browser-bridge/harvest/activity`**: end-of-pipe health —
+  per-endpoint capture counts (1h/24h windows), newest-capture age, feed
+  captures, unrated staged total. Measured at the ARCHIVE so it proves
+  the whole chain (wrap→capture→beacon→archive), not just the in-page
+  queue. Surfaced in the Bridge Lab (Archive activity / Feed captures /
+  Unrated staged rows, 🟢🟡🔴 by capture freshness).
+- **Perf traps**: the activity scan walks 130k+ archive entries — a
+  naive rglob takes 64s. Fixed-depth iteration (endpoint/l1/l2/files)
+  with mtime pruning + a 30s TTL cache → 2.8s cold, instant warm. The
+  unrated count uses a simple DISTINCT (the latest-link MAX() variant
+  scans the whole links table on the 2.4GB DB).
+- **re_enrich loop caveat**: `stage_harvested_feeds(re_enrich=True)`
+  resets the staged-set each call and processes newest-first under the
+  file cap — repeated calls re-scan the same newest 2000 files forever
+  instead of converging. Use ONE big call (limit_files ≥ total files)
+  or rely on incremental staging after.
+
+### Status-page freeze during rating bursts — stager write-lock hold (fixed 2026-10-22)
+- **Symptom**: /status page non-responsive 15-30s while applying ratings;
+  correlated with rating bursts. The server itself was NOT stalled
+  (diagnostics measured 0-10ms during rating bursts AND during live CDN
+  preserve downloads).
+- **Root cause chain**: the browsed stager's 30s auto-tick staged new
+  captures in ONE transaction — 200 files / 12k upserts held SQLite's
+  write lock for 5.7s (measured). WAL readers never block, but writers
+  serialize: every concurrent /rate commit then waits out the busy
+  timeout (up to 30s). The hanging rating POSTs filled the browser's
+  ~6-connection HTTP/1.1 pool, starving the status page's fetch (the
+  status.js comments already documented browser-pool starvation with
+  multiple tabs). The 15-30s symptom = the busy-timeout window.
+- **Fix**: chunked commits in `stage_harvested_feeds` — `db.commit()`
+  every `_COMMIT_CHUNK = 25` files, bounding each lock hold to ~0.7s.
+  Concurrent-writer probe during a full 200-file batch: max wait 9ms
+  (was 5,700ms). Rollback only loses the in-flight chunk.
+  `backfill_unrated_links` chunked too (_COMMIT_CHUNK × 20).
+- **Debugging lesson**: measured the server first (diagnostics latency
+  under synthetic bursts, real downloads) — it stayed instant, which
+  ruled out GIL/event-loop/health-lock theories and localized the stall
+  to write-lock contention projected through the browser connection
+  pool. Reproduce DB contention with a `BEGIN IMMEDIATE` prober thread
+  recording per-write wait percentiles.
+
+### Ratings reverting + artist counters drifting — concurrency races (fixed 2026-10-21)
+- **Symptoms**: keep/skip/discard tags applied optimistically, then some
+  revert to unrated; artist aggregate numbers decrease over time. Fast
+  z-key review (parallel /rate POSTs from the client) made it frequent.
+- **Race 1 — lost counter updates**: `_update_artist_preference` did
+  Python read-modify-write (`pref.keeps = (pref.keeps or 0) + 1`).
+  Concurrent transactions read the same stale counter and overwrite each
+  other — repro: 4 simultaneous keeps left keeps=1 (lost update). Fixed
+  with SQL-side atomic UPDATE expressions.
+- **Race 2 — WAL snapshot/UNIQUE failures → 500 → client rollback**:
+  pysqlite legacy threading + WAL means concurrent writers hit
+  `OperationalError` (BUSY_SNAPSHOT) that busy_timeout does NOT retry,
+  and concurrent first-ratings of one image hit `IntegrityError` (both
+  pass the not-found check, both INSERT, loser violates the
+  civitai_image_id UNIQUE). The client rolls back its optimistic tag on
+  non-200 → tile appears to revert. Fixed: `rate_civitai_image` wraps
+  `_rate_transaction` in rollback-and-retry (4 attempts, 50ms·2^n
+  backoff); each retry re-queries fresh.
+- **Race 3 — same-image stale previous_rating**: the transition decision
+  used `previous_rating` read earlier in the transaction; pysqlite
+  doesn't hold read snapshots across SELECTs, so no BUSY_SNAPSHOT fires
+  to trigger the retry — both writers apply "+1" → counter drift (+1
+  net after the link settles). Fixed:
+  `_transition_artist_counters_atomic` — a single Core UPDATE whose
+  decrement arm derives the link's old rating from a scalar subquery on
+  its CURRENT value (evaluated under SQLite's write lock; NULL for a
+  not-yet-inserted link). MUST run via db.execute BEFORE assigning the
+  link's new rating (ORM flush order is undefined; the subquery must see
+  the old value). Batch-discard keeps the caller-read fallback path.
+- **Test gotcha**: `tests/test_rate_concurrency.py` fixture must import
+  the router BEFORE `Base.metadata.create_all` — the router import
+  registers models on Base.metadata; create_all first yields an empty
+  schema and first-test-only "no such table" 503s.
+- Client already had the null-clobber guard (2026-10-09 fix); this was
+  the server-side half of the same symptom family.
+
+### Pending-tab close race + unrated-link backfill (2026-10-21)
+- **Symptom**: opened `/posts/22051050` (artist `qmwneb1200932`), bridge
+  auto-closed the tab after ~5s, artist absent from the unrated view.
+  TWO independent causes:
+- **Cause A — staged-but-unlinked rows**: an older stager upserted
+  `civitai_search_images` rows WITHOUT the standalone `rating=NULL`
+  marker link (that feature came later). The staged-files state marked
+  the captures processed, so the current stager skipped them forever —
+  ~9k images invisible in `/rated?rating=unrated` across many artists.
+  Fix: `backfill_unrated_links(db)` in `browsed_stager` repairs at the
+  row level (outerjoin anti-query + `_ensure_unrated_link` helper, also
+  extracted for reuse in the normal staging path). One call repaired
+  8,964 images (unrated 3,494 → 12,458). NOT another re_enrich pass —
+  state-file surgery can't see this gap.
+- **Cause B — pending-health close race**: auto-close (5s) could reap a
+  tab whose wrapper was installed AFTER the page's initial tRPC burst
+  (evaluate-after-load race): queue empty, health "pending" (no traffic
+  ever observed) → `_should_close_page` returned True → capture lost
+  silently. Fix: a pending page past the idle window gets ONE recovery
+  reload (init script is armed by then, so the replayed burst is
+  captured + beaconed); still pending after that → closeable. Guard
+  `_pending_reloaded` is restored only when real traffic is observed —
+  do NOT clear it in `framenavigated` (the recovery reload itself
+  navigates → infinite reload loop).
+- **Gotcha**: `_page_health` "pending" ≠ quiet: it means NO traffic was
+  ever observed, including by the wrapper. Pending tabs in
+  harvest/status are either too-new or wrapper-missed.
+
+### Video "Identical" dedupe hid distinct videos — placeholder hash (fixed 2026-10-14)
+- **Bug**: CivitAI's API returns a CONSTANT blurhash (`U00000fQ…`, solid
+  black frame) for EVERY video upload. The Search Lab's "Identical"
+  hide-filter dedupes on `hit.hash`, so the first video in a view hid
+  every other video — 311 rows shared the exact hash (294 video-named).
+- **Fix (user's design)**: `services/video_poster_hash.py` extracts a
+  poster frame (ffmpeg `-ss 0.5`, 1 frame, scale 64) from the PRESERVED
+  video bytes and computes a real 4×3 blurhash, cached on the new
+  `civitai_search_images.video_poster_hash` column (migration added to
+  `_ensure_civitai_search_media_columns`).
+- **Serving rule** (`_build_hit_from_search_image`): videos serve
+  `video_poster_hash`; if none exists the hit carries NO hash at all
+  (never dedupes). Images keep their per-image hash. The placeholder is
+  never served.
+- **Staging guards**: both the browsed stager and `_upsert_search_image`
+  reject the placeholder (`is_video_placeholder_hash`, prefix `U00000`)
+  when writing the blurhash column.
+- **Backfilled**: 1,020 preserved videos hashed (1,004 distinct — the 16
+  duplicates are genuine reposts, e.g. `X.mp4` vs `X-merged-….mp4`).
+  Unpreserved videos (~104) have no local bytes to hash: extracting a
+  CDN poster requires downloading the full mp4 (width-tier URLs 301 →
+  video). They carry no hash → never hidden as duplicates. Preserving
+  them later auto-enables hashing via `backfill_video_poster_hashes()`.
+- **Gotcha**: preserved webm bytes can be stored as `original.jpg` (the
+  CivitAI API declares image mimes for video assets; the preserve
+  sniffer stores the container) — candidate discovery accepts ANY
+  `original.*` file and lets ffmpeg probe the container.
+
+### Unrated-review "lost keep" was client-side ratings clobbering (fixed 2026-10-09)
+- **Symptom**: marking unrated images keep, then navigating back, showed
+  them unrated again. DB was provably intact (all 324 recent keeps
+  persisted, zero fork-reversion, unrated endpoint consistent with
+  latest-link ratings) — the ratings were never actually lost.
+- **Root cause**: `executeReviewSearch` merged the page response's
+  `ratings` map UNCONDITIONALLY. The unrated view returns `rating: null`
+  for every hit; a page response computed while rating POSTs were still
+  in flight (auto-load appends, load-more, fullscreen page-boundary
+  advance) includes just-rated images with null — arriving after the
+  optimistic set, the null clobbers the session rating. Badge vanishes;
+  going backward shows "no rating". Fast z-key review + auto-load made
+  this near-deterministic.
+- **Fix**: the merge now skips `null` values for ids already in
+  `state.imageRatings` — there is no un-rate flow, so a null from a page
+  response only ever means "stale page view". Mirrors the existing guard
+  in `fetchImageRatings` ("don't overwrite a rating the user just made").
+- **Audit trail (all clean)**: 3 link-creation sites are conditional
+  (rate/batch-discard/browsed-stager-only-when-no-link); rated view ranks
+  links by `created_at DESC, id DESC` — latest wins; only 10 images have
+  >1 link, all legitimate re-ratings; concurrent rating stress test 8/8
+  persisted; reload watcher scoped to backend/+src/ (preserve writes
+  can't restart the server).
+
 ### CivitAI deletions are permanent — preserve on keep-rating (2026-10-07)
 - **Policy reality**: CivitAI removes entire portfolios on moderation/
   blacklisting; deleted assets 404 at CDN + B2 and inside an AUTHENTICATED
@@ -182,10 +437,75 @@ via `atelierai.civitai.transport_log` (buffered daemon-thread writer; flush at
   keep-rated backlog (newest first — recent uploads vanish fastest);
   resumable via `image_resources/backfill_keep_preserves_state.json`
   (failures recorded; 404s are permanent deletions — don't blind-retry).
-- **Bridge evaluate timeout**: `browser_bridge.fetch()` now wraps
-  `page.evaluate` in `asyncio.wait_for` (BROWSER_BRIDGE_FETCH_TIMEOUT,
-  default 45s) — a wedged page context previously hung the endpoint
-  forever with no AbortSignal inside the page's own fetch().
+- **Bridge evaluate timeout**: BOTH `browser_bridge.fetch()` AND
+  `fetch_binary()` wrap `page.evaluate` in `asyncio.wait_for`
+  (BROWSER_BRIDGE_FETCH_TIMEOUT, default 45s) — a wedged page context
+  previously hung the endpoint forever with no AbortSignal inside the
+  page's own fetch(). fetch_binary (the preserve lane) was missed in the
+  2026-10-07 pass and caused the 2026-10-08 incident below.
+- **Preserve-lane hang stack (2026-10-08)**: wedged CDP page + unguarded
+  `fetch_binary.evaluate` + `ThreadPoolExecutor` context-manager join =
+  preserve-via-bridge requests stuck ~950s each (six stacked), pinning
+  connections and holding `possible_stalled_request`. Three-layer fix:
+  (1) evaluate timeout on fetch_binary; (2) the preserve wrapper ABANDONS
+  the worker thread on timeout (`shutdown(wait=False)` — never join a
+  thread blocked on CDP); (3) per-image single-flight guard
+  (`_bridge_inflight`) collapses duplicate preview POSTs. Diagnosis came
+  from /api/utilities/diagnostics active_requests — the health page
+  correctly identified the stalled route before the server became
+  unreachable.
+
+- **Client connection-pool starvation ≠ server down (2026-10-09)**: during
+  imports + fullscreen video browsing, the banner cried "Backend is not
+  responding" while /status showed loop-lag 0ms, DB OK, 1 active request.
+  Cause: browsers cap ~6 concurrent HTTP/1.1 connections per origin; video
+  range-requests + a 25s /api/filters/options (DISTINCT over 2.2M
+  observations, no coalescing) + repeated client re-fetches starved the
+  health poll client-side. Fixes: (1) banner distinguishes AbortError
+  (queued/starved → "slow/saturated" warning, 3 strikes, 6s timeout) from
+  TypeError (refused → "not reachable" critical); (2) server-side
+  single-flight for filters/options (`_get_filter_options_payload`,
+  private thread + own session, joiners share the future); (3) client-side
+  in-flight dedup + 2-min memo in main.js `fetchFilterOptions`. Uvicorn is
+  HTTP/1.1 only — media and API share one 6-connection pool per origin;
+  consider a second origin/port for media if it recurs.
+
+- **Bridge lock wedge blocks ALL bridge endpoints + reloads (2026-10-09)**:
+  `_ensure_connected()` held `self._lock` across unbounded
+  `playwright.start()`/`connect_over_cdp()` awaits. One wedged sidecar
+  handshake froze the lock forever; every bridge endpoint (14×
+  harvest/status pollers, refresh-session, harvest/install) queued behind
+  it — INCLUDING `disconnect()`, the manual recovery path, which needed the
+  same lock (stuck 1m17s). Compounding: uvicorn's default
+  `timeout_graceful_shutdown=None` waits for open connections forever, so
+  the wedged requests also blocked dev reloads — the old worker held port
+  8000 while the supervisor sat in do_wait. Fixes: (1) `_ensure_connected`
+  bounded by `asyncio.timeout(BROWSER_BRIDGE_CONNECT_TIMEOUT=10s)`;
+  (2) `disconnect()` bounded and never waits on ensure_connected — drops
+  references on stall; (3) `new_page` + status enumeration bounded;
+  (4) `timeout_graceful_shutdown=10` in `backend/main.py` `uvicorn.run` so
+  stale connections can never wedge a reload. Pattern: EVERY await that
+  can touch a wedged CDP transport needs a wait_for/timeout wrapper —
+  check new bridge code against this rule.
+
+- **Harvester blocked the loop + probe + review (2026-10-14)**: three
+  blockers found via /api/utilities/diagnostics during bridge-drain lag.
+  (1) `_stage_new_captures` ran `stage_harvested_feeds` (rglob + JSON +
+  per-item DB writes, up to 200 files) DIRECTLY on the event loop — every
+  30s tick froze all request serving for the batch duration (the status-
+  page lag); (2) `_archive_records` likewise did sync file I/O in
+  `drain()`; (3) `probe()` (harvest/status, polled 10s by Bridge Lab)
+  awaited `_run_janitor_duties` inline — janitor NAVIGATES pages (30s
+  goto each), so the status read stalled 10s+ per poll; meanwhile drained
+  work saturated the default executor so sync /rated starved → client
+  30s abort ("Review load failed: signal is aborted without reason").
+  Fixes: archive+staging offloaded to a DEDICATED 1-worker
+  `_staging_executor` (not run_in_executor(None) — that's the same AnyIO
+  pool serving sync endpoints); probe's per-page evaluates bounded at 5s
+  and janitor duties moved to fire-and-forget with `_janitor_inflight`
+  overlap guard; review `fetchWithTimeout` raised 30s→90s to ride out
+  transient pool saturation. Rule: probe/status reads must never await
+  mutating CDP work inline.
 
 ### Search Lab: no auto-search on refresh; mode in URL (2026-10-06)
 - Search mode NEVER auto-runs on page load/refresh — searches start only
@@ -559,7 +879,7 @@ is broken.
   searches via tRPC `image.getInfinite` with a `query` param.
 - `CivitaiSearchClient._trpc_search` mirrors the site's call: payload
   `{query, authed:true, sort:"Most Reactions", period:"AllTime",
-  browsingLevel, limit, cursor}`; auth via `__Secure-civ-token` cookie
+  browsingLevel, limit, cursor}`; auth via `__Host-civ-token` cookie
   (pulled from CivitaiAPI singleton in the router's client factory) —
   the endpoint 401s with "Please use the public API instead" without it.
 - Response is the columnar double-encoded flat array → reuse
@@ -582,6 +902,41 @@ is broken.
   search.py owns this.
 - Video detection in `_build_hit_from_search_image` also accepts stored
   legacy B2/transcode full URLs (uuid-extractor recovers the bare uuid).
+
+### CivitAI removed `url` from `image.get` responses (2026-11-16)
+
+**Problem:** CivitAI scrubbed the media UUID field (`url`) from the
+`image.get` tRPC response (now `null`, verified across the DB cache: null
+for essentially all responses fetched after 2026-11-16). Every import via
+`_resolve_civitai_image_target` failed with
+`502: CivitAI image X did not include a downloadable URL` even though the
+image is still fully visible at civitai.red and locally preserved bytes
+existed. The Meilisearch hits, `image.getInfinite` items, and
+`tag.getVotableTags`/`image.getGenerationData` responses still carry
+everything else; only `image.get.url` was removed.
+
+**Fix (2026-12-03):** UUID recovery ladder in `_resolve_civitai_image_target`
+(`app/backend/main.py`), patched into `basic_info["url"]` before
+`CivitaiImage.from_single_image` so ALL downstream consumers see a normal
+field:
+1. `_lookup_local_civitai_uuid(image_id)` — zero network: `CivitaiSearchImage.uuid`
+   (populated by Search Lab rating/browsed-staging/preserve) then the
+   preserved-media sidecar `source_url`. Uses `_extract_bare_civitai_uuid`
+   (regex-based, handles bare UUID / full legacy CDN URL).
+2. `_fetch_civitai_uuid_from_post(api, image_id, post_id)` — remote fallback
+   via `fetch_post_images` (`image.getInfinite` items still carry `url`).
+   Only fires when the UUID is missing everywhere locally (direct URL import
+   of a never-seen image).
+
+After recovery, `_download_civitai_image_with_validation`'s media-cache
+read-through serves previously preserved bytes without any CDN fetch
+(`selected_url="cache://civitai_search_media/<id>"`). Verified end-to-end:
+image 123135285 imported with file hash identical to the preserved sha256.
+
+**Tests:** `app/tests/test_civitai_uuid_recovery.py` (13) — local row
+recovery (bare + legacy URL forms), sidecar recovery, DB fail-open, post
+fallback (match/miss/no-post-id/API-failure), resolve wiring (local patch,
+remote fallback, still-502-when-unrecoverable).
 
 ### Broken `original=true` CDN route (May 2025)
 Some CivitAI images have a UUID for which the `original=true` CDN route returns HTTP 404 (`"File with such name does not exist"`), while the image is still perfectly visible on civitai.com via width-transformed routes. This appears to be a CivitAI CDN storage issue where the original file wasn't properly stored but derived transforms were generated.

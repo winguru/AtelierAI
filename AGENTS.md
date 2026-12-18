@@ -163,11 +163,22 @@ For files that reference multiple memory docs:
 - Update this file when project structure or conventions change.
 - Always run ruff and/or pylint to check for warnings and errors after any code changes
 
-## MCP (Model Context Protocol) Considerations
+## MCP (Model Context Protocol) and Tool Considerations
 
+Serena is currently **not registered** (removed from `.vscode/mcp.json`). It is
+parked rather than deleted — the notes below are kept for a possible future
+retry. To re-enable it, restore the `serena` server entry in
+`.vscode/mcp.json` and uncomment this block.
+
+<!-- parked: Serena guidance (not active)
 - Serena is registered as a workspace MCP server in `.vscode/mcp.json` and automatically activates this project at startup.
 - At the start of a session, read Serena's initial instructions before using its symbolic tools.
 - If Serena tools are unavailable, check `MCP: List Servers` and the Serena MCP output before continuing with repeated file reads.
 - This checkout's Serena project is named `AtelierAI-devcontainer` (see `.serena/project.yml`) to disambiguate it from other local AtelierAI checkouts registered in a developer's global Serena project registry.
 - A developer's user-profile-level Serena entry (if configured, e.g. `oraios/serena`) runs on the local client machine, not inside this devcontainer, and cannot see `/workspace` or this project. If both a global and the workspace `serena` server are active, chat tools may show duplicated `serena`/`serena2` tool sets; disable the global entry for this workspace via `MCP: List Servers` to avoid calling the non-functional instance.
 - Serena's version in this container is pinned in `.devcontainer/Dockerfile` (`serena-agent==<version>`), not `@latest`, for reproducible builds. Bump intentionally with `uv tool upgrade serena-agent --prerelease=allow` and re-pin the Dockerfile line to match.
+- **Always use symbolic exploration first.** If you need to view logic inside a file, prioritize utilizing `search_symbols`, `view_outline`, `grep`, or regex search tools rather than raw file reading.
+-->
+
+- **Do not read files line-by-line** or map large files sequentially using `read_file` or view tools. This triggers safety blocks.
+- If you absolutely must read a raw file, request a maximum of 20–30 lines at a time and interleave your reads with non-read actions to prevent rate-limit blocks.

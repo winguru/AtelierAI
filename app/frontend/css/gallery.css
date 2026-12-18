@@ -6,6 +6,13 @@
  */
 
 :root {
+  /* Fonts. The page never set a font, so it fell back to the browser's
+     default serif (Times); only form controls looked right because browsers
+     give those their own system font. Reuse the shared control font so the
+     lab matches the rest of the app, and keep a monospace face for
+     debug-level info (keys, counters, debug chips). */
+  --glab-font: var(--global-control-font, "Avenir Next", "Nunito Sans", "Trebuchet MS", sans-serif);
+  --glab-font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
   --glab-bg: #faf7f2;
   --glab-panel: #ffffff;
   --glab-panel-muted: #f0ebe3;
@@ -22,6 +29,17 @@
   --glab-shadow: 0 2px 10px rgba(43, 38, 32, 0.08);
   --glab-thumb-size: 165px;
   --glab-radius: 10px;
+}
+
+/* One font for the whole page. Form controls (input, select, button, textarea)
+   do not inherit fonts by default, so set them explicitly — otherwise they
+   stay on the browser's system font and the page is inconsistent again. */
+body,
+.glab-shell input,
+.glab-shell select,
+.glab-shell button,
+.glab-shell textarea {
+  font-family: var(--glab-font);
 }
 
 body[data-theme='dark'] {
@@ -449,6 +467,14 @@ body.mod-range .gtile-selection {
   word-break: break-all;
 }
 
+/* Debug-level rows (machine identifiers like Key / Hash): monospace and
+   slightly muted, so they read as secondary diagnostic info. */
+.gsidebar-field-debug .gsidebar-field-value {
+  font-family: var(--glab-font-mono);
+  font-size: 11px;
+  color: var(--glab-ink-soft);
+}
+
 .gsidebar-tags {
   display: flex;
   flex-wrap: wrap;
@@ -547,7 +573,7 @@ body.mod-range .gtile-selection {
   gap: 18px;
   color: rgba(255, 255, 255, 0.85);
   font-size: 13px;
-  font-family: monospace;
+  font-family: var(--glab-font-mono);
 }
 
 .gfullscreen-close,
@@ -588,7 +614,7 @@ body.mod-range .gtile-selection {
 /* ── Debug chips (status bar) ── */
 .gdebug-chip {
   font-size: 11px;
-  font-family: ui-monospace, monospace;
+  font-family: var(--glab-font-mono);
   padding: 2px 10px;
   border-radius: 999px;
   border: 1px solid var(--glab-stroke);

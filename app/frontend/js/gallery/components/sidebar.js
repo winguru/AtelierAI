@@ -58,8 +58,12 @@ export function createSidebar(mount) {
     const wrap = document.createElement('div');
     wrap.className = 'gsidebar-fields';
 
+    // A third element marks debug-level rows (machine identifiers). They render
+    // in the monospace face, consistent with the debug chips and the fullscreen
+    // info bar, so "info you'd only look at while debugging" is visibly
+    // secondary to the human-readable properties.
     const rows = [
-      ['Key', it.key],
+      ['Key', it.key, true],
       ['Type', it.type],
       ['Status', it.status],
       ['Origin', it.provenance?.origin],
@@ -67,12 +71,12 @@ export function createSidebar(mount) {
       ['Added', formatDate(it.dates?.added)],
       ['Source', it.identity?.sourceSite],
       ['NSFW', it.nsfw?.rating],
-      ['Hash', it.identity?.fileHash ? `${String(it.identity.fileHash).slice(0, 16)}…` : null],
+      ['Hash', it.identity?.fileHash ? `${String(it.identity.fileHash).slice(0, 16)}…` : null, true],
     ];
-    for (const [label, value] of rows) {
+    for (const [label, value, isDebug] of rows) {
       if (value === null || value === undefined || value === '') continue;
       const row = document.createElement('div');
-      row.className = 'gsidebar-field';
+      row.className = 'gsidebar-field' + (isDebug ? ' gsidebar-field-debug' : '');
       row.innerHTML = `<span class="gsidebar-field-label">${escapeHTML(label)}</span>` +
         `<span class="gsidebar-field-value">${escapeHTML(String(value))}</span>`;
       wrap.appendChild(row);

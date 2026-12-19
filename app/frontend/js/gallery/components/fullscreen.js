@@ -11,6 +11,14 @@
 import { progressiveLoad, TIERS } from '../core/resource-resolver.js';
 
 /**
+ * Reveal grace window for the fullscreen image (ms). While open, the first
+ * thumb/original upgrade is held back this long so a fast original becomes
+ * the first thing painted instead of a thumb that immediately upgrades.
+ * Slow resources simply exceed the window and behave progressively.
+ */
+const FULLSCREEN_REVEAL_DELAY_MS = 100;
+
+/**
  * @param {HTMLElement} [mount] host for the overlay (creates its own
  *   element appended to body when omitted — never wipes the host)
  * @param {{
@@ -57,6 +65,14 @@ export function createFullscreen(mount, options = {}) {
   let loader = null;
   /** Generation counter: navigation bumps it; stale upgrades dropped. */
   let generation = 0;
+  /**
+   * Reveal grace window state. `revealTimer` holds the hidden-period timer;
+   * `pendingReveal` is the newest tier URL that arrived inside the window —
+   * the timer reveals whichever upgrade landed last (the original normally
+   * beats the timer, so the thumb is never shown at all).
+   */
+  let revealTimer = null;
+  let pendingReveal = null;
 
   overlay.querySelector('.gfullscreen-close')?.addEventListener('click', close);
   overlay.querySelector('.gfullscreen-nav-prev')?.addEventListener('click', () => onNavigate(-1));
@@ -81,6 +97,8 @@ export function createFullscreen(mount, options = {}) {
     nameEl.textContent = item.identity?.fileName || item.key;
 
     loader?.cancel();
+    if (revealTimer) { clearTimeout(revealTimer); revealTimer = null; }
+    pendingReveal = null;
     img.classList.remove('loaded');
     placeholder.style.backgroundImage = '';
     tierEl.textContent = 'placeholder';
@@ -123,9 +141,33 @@ export function createFullscreen(mount, options = {}) {
         if (tier === TIERS.BLURHASH && url) {
           placeholder.style.backgroundImage = `url("${url}")`;
         } else if (tier >= TIERS.THUMB) {
-          if (img.src !== url) img.src = url;
-          img.classList.add('loaded');
-          tierEl.textContent = tierName(tier);
+          // Reveal grace window: the grid tile under the cursor already
+          // shows this item's thumbnail, so revealing the fullscreen thumb
+          // only to swap it for the original a moment later reads as a
+          // double-flash — worst for local files, where the original lands
+          // a few ms behind the thumb. Hold the image hidden for a short
+          // window; whichever tier arrives last inside the window wins (the
+          // original normally beats the timer, so no thumb is ever shown).
+          // Slower resources (CDN) exceed the window and keep today's
+          // progressive thumb-then-original behavior.
+          // A later-but-worse tier never displaces an already-received
+          // better one (e.g. cached original arriving before the thumb).
+          if (pendingReveal && pendingReveal.tier > tier) {
+            tierEl.textContent = tierName(pendingReveal.tier);
+            return;
+          }
+          pendingReveal = { tier, url };
+          if (!revealTimer) {
+            revealTimer = setTimeout(() => {
+              revealTimer = null;
+              const current = pendingReveal;
+              pendingReveal = null;
+              if (gen !== generation || !current) return; // navigated away
+              if (img.src !== current.url) img.src = current.url;
+              img.classList.add('loaded');
+              tierEl.textContent = tierName(current.tier);
+            }, FULLSCREEN_REVEAL_DELAY_MS);
+          }
         }
       },
       onSettled(finalTier, failed) {
@@ -178,6 +220,8 @@ export function createFullscreen(mount, options = {}) {
     open = false;
     generation += 1;
     loader?.cancel();
+    if (revealTimer) { clearTimeout(revealTimer); revealTimer = null; }
+    pendingReveal = null;
     overlay.classList.add('hidden');
     document.body.classList.remove('gfullscreen-open');
     video.pause?.();

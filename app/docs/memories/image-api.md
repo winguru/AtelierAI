@@ -103,6 +103,14 @@ prefers the 4x4 and falls back to the column, `ImageProcessor` now encodes
 hash instead of storing none (which made pairs fall back to CivitAI's
 server-side hash and look different from their byte-identical twins).
 `scripts/backfill_image_columns.py --blurhash-only` aligns legacy rows
-(promote 4x4 → column; compute missing; videos are `blurhash_videos_skipped`,
-NOT errors — PIL cannot open containers). Live run: 46,265 upgraded,
-3,770 videos skipped, 0 errors.
+(promote 4x4 → column; compute missing images; route videos — by extension
+OR mimetype, since a few videos are stored under .jpg names — to
+`compute_video_poster_blurhash`, which extracts a poster frame via ffmpeg
+from the preserved `civitai_search_media/<id>/original.*` bytes. Videos
+without preserved bytes keep NULL (`blurhash_videos_skipped`, NOT errors)
+and the frontend falls back to CivitAI's real hash; CivitAI's constant
+`U00000…` placeholder is treated as no-hash. Live run: 46,265 images
+upgraded to 4x4 + 3,266 videos hashed; 504 videos keep the fallback. All
+duplicate-hash groups — image and video — now render consistent
+placeholders. Note: video rows keyed on `civitai_image_id`; rows without
+one cannot be extracted locally.

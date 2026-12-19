@@ -114,3 +114,16 @@ upgraded to 4x4 + 3,266 videos hashed; 504 videos keep the fallback. All
 duplicate-hash groups — image and video — now render consistent
 placeholders. Note: video rows keyed on `civitai_image_id`; rows without
 one cannot be extracted locally.
+
+### Fullscreen reveal: originals bypass the grace window (2026-12-19)
+Fullscreen flash suppression gates only the thumb/preview tiers: a lower
+tier waits out `FULLSCREEN_REVEAL_DELAY_MS` (150ms) before painting, but
+the ORIGINAL paints the moment it decodes. Paired with a triple-buffer
+prefetch (`fullscreen.prefetch(neighbor)` called from
+`navigateFullscreen`/`openFullscreenAt`) the original is nearly always
+cache-served, so navigation reveals in ~10-25ms. Tuning history: a
+uniform 100ms window (hold everything) hid the thumb flash but felt
+sluggish; raising it to 150ms made it worse; gating only lower tiers +
+prefetch removed the wait entirely. Do not reintroduce a blanket delay
+on the original tier — that was the regression users felt. Videos are
+unaffected (poster + autoplay path).

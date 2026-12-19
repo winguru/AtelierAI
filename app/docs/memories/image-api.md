@@ -93,3 +93,16 @@ Cache gotcha: `index.html` loads `main.js` with a `?v=` cache-buster — bump it
 ## Gotchas
 - Adding a column to `ImageModel` does NOT make it appear in `/images/` responses — must update both DTO and merge logic
 - Sidecar JSON can override DB values in the display pipeline
+
+### Blurhash display prefers the 4x4 block (2026-12-19)
+The legacy `blurhash` column holds a 28-char 4x3 hash that decodes with
+visible "cropped" banding (missing fourth frequency row); the finer 4x4 sits
+in `json_metadata.blurhash["4x4"]`. `ImageData._resolve_display_blurhash`
+prefers the 4x4 and falls back to the column, `ImageProcessor` now encodes
+4x4 for new imports, and the CivitAI duplicate-asset ingest computes a local
+hash instead of storing none (which made pairs fall back to CivitAI's
+server-side hash and look different from their byte-identical twins).
+`scripts/backfill_image_columns.py --blurhash-only` aligns legacy rows
+(promote 4x4 → column; compute missing; videos are `blurhash_videos_skipped`,
+NOT errors — PIL cannot open containers). Live run: 46,265 upgraded,
+3,770 videos skipped, 0 errors.

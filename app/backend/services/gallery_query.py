@@ -91,6 +91,7 @@ _CURSOR_PREFIX_TO_SORT = {
     "dc": "date_created",
     "mc": "metadata_created",
     "fs": "file_size",
+    "fh": "file_hash",
     "ci": "civitai_image_id",
     "cp": "civitai_post_id",
     "an": "artist",
@@ -110,6 +111,8 @@ def _cursor_sort_column(sort: str):
         return ImageModel.metadata_created, "mc"
     if sort == "file_size":
         return ImageModel.file_size, "fs"
+    if sort == "file_hash":
+        return ImageModel.file_hash, "fh"
     if sort == "civitai_image_id":
         return ImageModel.civitai_image_id, "ci"
     if sort == "civitai_post_id":
@@ -621,6 +624,8 @@ class GalleryQuery:
             _order_cols = [ImageModel.metadata_created, ImageModel.id]
         elif sort == "file_size":
             _order_cols = [ImageModel.file_size, ImageModel.id]
+        elif sort == "file_hash":
+            _order_cols = [ImageModel.file_hash, ImageModel.id]
         elif sort == "civitai_image_id":
             _order_cols = [ImageModel.civitai_image_id, ImageModel.id]
         elif sort == "civitai_post_id":
@@ -898,7 +903,7 @@ class GalleryQuery:
             if last_img is None:
                 return None
             if sort in ("date_modified", "date_created", "metadata_created",
-                        "file_size", "civitai_image_id", "civitai_post_id", "artist"):
+                        "file_size", "file_hash", "civitai_image_id", "civitai_post_id", "artist"):
                 if sort == "date_modified":
                     key_val = last_img.date_modified
                 elif sort == "date_created":
@@ -907,6 +912,8 @@ class GalleryQuery:
                     key_val = last_img.metadata_created
                 elif sort == "file_size":
                     key_val = last_img.file_size
+                elif sort == "file_hash":
+                    key_val = last_img.file_hash
                 elif sort == "civitai_image_id":
                     key_val = last_img.civitai_image_id
                 elif sort == "civitai_post_id":

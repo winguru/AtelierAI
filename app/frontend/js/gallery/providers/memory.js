@@ -152,6 +152,12 @@ export function createMemoryProvider(items, options = {}) {
     }
     sorted.sort((a, b) => {
       if (sort === 'file_size') return ((a.media?.fileSize || 0) - (b.media?.fileSize || 0)) * dir;
+      if (sort === 'file_hash') {
+        const left = a.identity?.fileHash;
+        const right = b.identity?.fileHash;
+        if (left == null || right == null) return left == null ? (right == null ? 0 : 1) : -1;
+        return (left < right ? -1 : left > right ? 1 : a.key < b.key ? -1 : a.key > b.key ? 1 : 0) * dir;
+      }
       const da = Date.parse(a.dates?.added || '') || 0;
       const db = Date.parse(b.dates?.added || '') || 0;
       // date_added/date_created/date_modified + civitai/post/artist sorts

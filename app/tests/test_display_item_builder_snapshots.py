@@ -298,6 +298,43 @@ def test_query_api_snapshot_sort_orders(client, sort):
     _assert_snapshot(f"query-sort-{sort}", data["images"])
 
 
+@pytest.mark.parametrize("order", ["asc", "desc"])
+def test_query_hash_sort_paginates_duplicate_hashes(client, snapshot_db, order):
+    db, _engine = snapshot_db
+    images = {"limit": 1, "sort": "file_hash", "order": order, "group_variants": False}
+    rows = []
+    while True:
+        result = _post_query(client, {"images": images})
+        rows.extend(result["images"])
+        cursor = result["page"].get("next_cursor")
+        if cursor is None:
+            break
+        assert cursor.startswith("fh:")
+        images["cursor"] = cursor
+        assert len(rows) <= 10
+
+    expected = sorted(
+        ((image.file_hash, image.id) for image in db.query(ImageModel).all()),
+        reverse=order == "desc",
+    )
+    assert [(row["file_hash"], row["base_image_id"]) for row in rows] == expected
+    duplicate_rows = [row for row in rows if row["file_hash"] == "duplicatehash00000000000000001"]
+    assert len(duplicate_rows) == 2
+    assert abs(rows.index(duplicate_rows[0]) - rows.index(duplicate_rows[1])) == 1
+
+
+def test_query_hash_sort_with_duplicate_filter(client):
+    payload = {
+        "filter": {"included": {"status": "duplicate_hash"}},
+        "images": {"limit": 1, "sort": "file_hash", "order": "asc", "group_variants": False},
+    }
+    first = _post_query(client, payload)
+    payload["images"]["cursor"] = first["page"]["next_cursor"]
+    second = _post_query(client, payload)
+    assert first["images"][0]["file_hash"] == second["images"][0]["file_hash"]
+    assert first["images"][0]["base_image_id"] != second["images"][0]["base_image_id"]
+
+
 def test_query_api_snapshot_unfiltered_summary(client):
     payload = {
         "summary": {"fields": ["total_count"]},

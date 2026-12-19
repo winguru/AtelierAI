@@ -24,6 +24,7 @@ export const SORT_OPTIONS = Object.freeze([
   { value: 'date_created', label: 'File created (disk)' },
   { value: 'date_modified', label: 'File modified (disk)' },
   { value: 'file_size', label: 'File size' },
+  { value: 'file_hash', label: 'Hash' },
   { value: 'civitai_image_id', label: 'Image ID (CivitAI)' },
   { value: 'civitai_post_id', label: 'Post (grouping)' },
   { value: 'artist', label: 'Artist' },

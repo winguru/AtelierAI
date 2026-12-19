@@ -2,6 +2,12 @@
 
 ## Design Decisions
 
+### Gallery hash sort
+`file_hash` sorting uses `ImageModel.file_hash`, the same value as the
+`duplicate_hash` status filter, with image ID as a deterministic tiebreaker.
+Its `fh:` keyset cursor must retain both values across pages. Variant grouping
+can collapse matching hashes; use Flat grouping to see individual images.
+
 ### Gallery change invalidation
 SQLite image and related metadata changes are recorded transactionally in the
 bounded `gallery_image_changes` journal by `services/image_changes.py`.

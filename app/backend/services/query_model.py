@@ -113,7 +113,7 @@ class ImagePageSpec(BaseModel):
     )
     sort: Literal[
         "date_added", "date_created", "date_modified", "metadata_created",
-        "file_size", "civitai_image_id", "civitai_post_id", "artist",
+        "file_size", "file_hash", "civitai_image_id", "civitai_post_id", "artist",
         "random", "relevance",
     ] = "date_added"
     order: Literal["asc", "desc"] = "desc"

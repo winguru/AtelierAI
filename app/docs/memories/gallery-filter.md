@@ -79,6 +79,12 @@ matched nothing while base model / prompt had no filter at all.
   script (`write_rows_sqlite`, raw sqlite3) and the live path
   (`sync_image_generation_rows`). Resource types mirror
   `_resource_type_from_civitai` (`checkpoint`/`lora`/`embedding`/…, lowercase).
+- **Index ownership:** replace and skip only processes with source type
+  `civitai` and source label `civitai:getGenerationData`. Preserve other
+  processes, even for the same image. Refuse replacement when an owned process
+  has source assets, field values, or provenance records, or another process
+  references an owned stage; the live path fails open without discarding those
+  records.
 - **SQL, not Python ID sets.** The four new terms compile to
   `ImageModel.id IN (SELECT …)` on the query itself, so they work whether or
   not a caller intersects `apply_gallery_filter`'s `pre_filtered_ids`.

@@ -22,7 +22,7 @@ Source of truth is ``civitai_data.normalized.generation`` in the sidecar
 ``routers.civitai.models`` reads the sparse legacy ``civitai`` key instead,
 which is why ``model_observations`` was never populated.
 
-Both paths are idempotent: rows for an image are deleted and rewritten.
+Both paths replace only rows owned by the CivitAI envelope index.
 """
 
 from __future__ import annotations
@@ -38,6 +38,7 @@ from sqlalchemy.orm import Session
 logger = logging.getLogger(__name__)
 
 SOURCE_TYPE = "civitai"
+SOURCE_LABEL = "civitai:getGenerationData"
 
 #: CivitAI ``modelType`` → canonical ``generation_resources.resource_type``.
 #: Mirrors ``routers.civitai.models._resource_type_from_civitai`` so the two
@@ -166,7 +167,7 @@ def build_rows(
     process = {
         "image_id": image_id,
         "source_type": SOURCE_TYPE,
-        "source_label": "civitai:getGenerationData",
+        "source_label": SOURCE_LABEL,
         "is_preferred": 1,
         "is_user_supplied": 0,
         "platform_name": "civitai",
@@ -266,14 +267,38 @@ def build_rows(
 # ---------------------------------------------------------------------------
 
 def _delete_rows_core(execute, image_id: int) -> None:
-    """Remove every generation row for ``image_id`` (any source_type)."""
+    """Remove only this index's generation rows for ``image_id``."""
+    process_query = (
+        "SELECT id FROM generation_processes "
+        "WHERE image_id = ? AND source_type = ? AND source_label = ?"
+    )
+    params = (image_id, SOURCE_TYPE, SOURCE_LABEL)
+    for table in ("generation_source_assets", "generation_field_values", "generation_provenance_records"):
+        if execute(
+            f"SELECT 1 FROM {table} WHERE process_id IN ({process_query}) LIMIT 1",
+            params,
+        ).fetchone():
+            raise ValueError(f"Cannot replace generation index with dependent metadata in {table}")
+    for table in (
+        "generation_prompts", "generation_resources", "generation_source_assets",
+        "generation_field_values", "generation_provenance_records",
+    ):
+        if execute(
+            f"SELECT 1 FROM {table} WHERE stage_id IN "
+            f"(SELECT id FROM generation_stages WHERE process_id IN ({process_query})) "
+            f"AND process_id NOT IN ({process_query}) LIMIT 1",
+            params + params,
+        ).fetchone():
+            raise ValueError(f"Cannot replace generation index with external stage references in {table}")
     for table in ("generation_prompts", "generation_resources", "generation_stages"):
         execute(
-            f"DELETE FROM {table} WHERE process_id IN "
-            f"(SELECT id FROM generation_processes WHERE image_id = ?)",
-            (image_id,),
+            f"DELETE FROM {table} WHERE process_id IN ({process_query})",
+            params,
         )
-    execute("DELETE FROM generation_processes WHERE image_id = ?", (image_id,))
+    execute(
+        "DELETE FROM generation_processes WHERE image_id = ? AND source_type = ? AND source_label = ?",
+        params,
+    )
 
 
 def _insert_rows_core(execute, image_id: int, rows: dict[str, list[Any]]) -> dict[str, int]:
@@ -316,8 +341,8 @@ def sync_image_generation_rows(
 ) -> bool:
     """Live path: (re)index one image from its sidecar. Returns success.
 
-    Always deletes the image's existing rows first, so an envelope that no
-    longer carries a generation block leaves nothing stale behind.
+    Replaces only rows owned by this index. An envelope that no longer carries
+    a generation block removes its stale index rows.
 
     ``commit=False`` when the caller owns the transaction (the import path
     flushes the image row but commits later — a separate session could not

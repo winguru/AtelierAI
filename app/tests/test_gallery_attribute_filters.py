@@ -21,15 +21,19 @@ if str(_BACKEND) not in sys.path:
 import pytest
 from database import Base
 from models import (
+    GenerationFieldValue,
     GenerationProcess,
     GenerationPrompt,
+    GenerationProvenanceRecord,
     GenerationResource,
+    GenerationSourceAsset,
+    GenerationStage,
     ImageModel,
 )
 from services.gallery_facets import facet_values, facets_payload
 from services.gallery_filter_service import apply_gallery_filter, parse_gallery_filter
 from services.image_query_service import ImageQueryService
-from sqlalchemy import create_engine, or_
+from sqlalchemy import create_engine, or_, text
 from sqlalchemy.orm import sessionmaker
 
 # ---------------------------------------------------------------------------
@@ -463,6 +467,119 @@ class TestLiveIndexHook:
         p = tmp_path / f"{name}.json"
         p.write_text(json.dumps({"civitai_data": {"normalized": {"generation": generation}}}))
         return p
+
+    @pytest.mark.parametrize("foreign_keys", [False, True])
+    @pytest.mark.parametrize("writer", ["live", "bulk"])
+    def test_refresh_preserves_other_sources(self, db, tmp_path, foreign_keys, writer):
+        from services.generation_metadata_index import (
+            build_rows,
+            sync_image_generation_rows,
+            write_rows_sqlite,
+        )
+
+        db.execute(text(f"PRAGMA foreign_keys = {int(foreign_keys)}"))
+        image = _image(db, "other.png")
+        other = _process(db, image, prompt="other source prompt")
+        other.source_type = "comfyui"
+        other.source_label = "user workflow"
+        same_source = _process(db, image, prompt="separate civitai prompt")
+        same_source.source_label = "other civitai metadata"
+        db.add(GenerationSourceAsset(process_id=other.id, asset_role="input"))
+        db.flush()
+        sidecar = self._sidecar(tmp_path, "other", {"prompt": "first index"})
+
+        def refresh(prompt):
+            generation = {"prompt": prompt}
+            if writer == "live":
+                self._sidecar(tmp_path, "other", generation)
+                assert sync_image_generation_rows(db, image.id, sidecar, commit=False)
+            else:
+                connection = db.connection().connection.driver_connection
+                write_rows_sqlite(connection, image.id, build_rows(image.id, generation))
+
+        refresh("first index")
+        refresh("updated index")
+        db.expire_all()
+        assert db.query(GenerationProcess).filter_by(image_id=image.id).count() == 3
+        assert db.query(GenerationSourceAsset).filter_by(process_id=other.id).count() == 1
+        prompts = {row.prompt_text for row in db.query(GenerationPrompt).all()}
+        assert prompts == {"other source prompt", "separate civitai prompt", "updated index"}
+
+        sidecar.write_text(json.dumps({"civitai_data": {"normalized": {}}}))
+        assert sync_image_generation_rows(db, image.id, sidecar, commit=False)
+        db.expire_all()
+        assert db.query(GenerationProcess).filter_by(image_id=image.id).count() == 2
+        assert db.query(GenerationSourceAsset).filter_by(process_id=other.id).count() == 1
+
+    @pytest.mark.parametrize("foreign_keys", [False, True])
+    @pytest.mark.parametrize("dependent_type", ["asset", "field", "provenance"])
+    def test_dependent_metadata_prevents_index_replacement(
+        self, db, tmp_path, foreign_keys, dependent_type,
+    ):
+        from services.generation_metadata_index import (
+            build_rows,
+            sync_image_generation_rows,
+            write_rows_sqlite,
+        )
+
+        db.execute(text(f"PRAGMA foreign_keys = {int(foreign_keys)}"))
+        image = _image(db, "protected.png")
+        sidecar = self._sidecar(tmp_path, "protected", {"prompt": "original"})
+        assert sync_image_generation_rows(db, image.id, sidecar, commit=False)
+        process = db.query(GenerationProcess).filter_by(image_id=image.id).one()
+        dependent = {
+            "asset": lambda: GenerationSourceAsset(process_id=process.id, asset_role="input"),
+            "field": lambda: GenerationFieldValue(process_id=process.id, field_name="custom"),
+            "provenance": lambda: GenerationProvenanceRecord(process_id=process.id),
+        }[dependent_type]()
+        db.add(dependent)
+        db.flush()
+        self._sidecar(tmp_path, "protected", {"prompt": "replacement"})
+
+        connection = db.connection().connection.driver_connection
+        with pytest.raises(ValueError, match="dependent metadata"):
+            write_rows_sqlite(connection, image.id, build_rows(image.id, {"prompt": "replacement"}))
+        assert not sync_image_generation_rows(db, image.id, sidecar, commit=False)
+        assert db.query(type(dependent)).filter_by(process_id=process.id).count() == 1
+        assert db.query(GenerationPrompt).filter_by(process_id=process.id).one().prompt_text == "original"
+        db.commit()
+        db.execute(text("PRAGMA foreign_keys = OFF"))
+
+    @pytest.mark.parametrize("foreign_keys", [False, True])
+    def test_external_stage_reference_prevents_replacement(self, db, tmp_path, foreign_keys):
+        from services.generation_metadata_index import sync_image_generation_rows
+
+        db.execute(text(f"PRAGMA foreign_keys = {int(foreign_keys)}"))
+        image = _image(db, "stage.png")
+        sidecar = self._sidecar(tmp_path, "stage", {"prompt": "original"})
+        assert sync_image_generation_rows(db, image.id, sidecar, commit=False)
+        indexed = db.query(GenerationProcess).filter_by(image_id=image.id).one()
+        stage = db.query(GenerationStage).filter_by(process_id=indexed.id).one()
+        other = _process(db, image)
+        other.source_type = "comfyui"
+        db.add(GenerationSourceAsset(process_id=other.id, stage_id=stage.id, asset_role="input"))
+        db.flush()
+        self._sidecar(tmp_path, "stage", {"prompt": "replacement"})
+
+        assert not sync_image_generation_rows(db, image.id, sidecar, commit=False)
+        assert db.query(GenerationStage).filter_by(id=stage.id).count() == 1
+        assert db.query(GenerationSourceAsset).filter_by(stage_id=stage.id).count() == 1
+        assert db.query(GenerationPrompt).filter_by(process_id=indexed.id).one().prompt_text == "original"
+
+    def test_backfill_only_skips_its_own_index(self, db):
+        from scripts.backfill_generation_metadata import _load_existing_processes
+
+        image = _image(db, "backfill.png")
+        other = _process(db, image)
+        other.source_type = "comfyui"
+        db.flush()
+        connection = db.connection().connection.driver_connection
+        assert image.id not in _load_existing_processes(connection)
+
+        indexed = _process(db, image)
+        indexed.source_label = "civitai:getGenerationData"
+        db.flush()
+        assert image.id in _load_existing_processes(connection)
 
     def test_indexes_inside_ambient_transaction(self, tmp_path):
         from services.generation_metadata_index import sync_image_generation_rows

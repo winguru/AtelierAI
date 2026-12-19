@@ -21,17 +21,16 @@ This script reads that envelope block and writes, per image:
 
 Sidecars are joined to ``images`` by ``file_hash`` (the sidecar file stem).
 
-Idempotent: rows for an image are deleted and rewritten, so re-running is
-safe. Run with ``--dry-run`` to report coverage without writing.
+Idempotent: this index's rows for an image are replaced, without modifying
+other processes. Run with ``--dry-run`` to report coverage without writing.
 
 Usage (from repo root, venv active)::
 
     python app/scripts/backfill_generation_metadata.py --dry-run
     python app/scripts/backfill_generation_metadata.py --commit-every 500
 
-Reversal: ``DELETE FROM generation_resources; DELETE FROM generation_prompts;
-DELETE FROM generation_stages; DELETE FROM generation_processes;`` — no other
-table is touched.
+Do not delete all generation rows to reverse a backfill: other metadata
+sources can share these tables.
 """
 
 from __future__ import annotations
@@ -49,6 +48,8 @@ _SCRIPT_DIR = Path(__file__).parent
 sys.path.insert(0, str(_SCRIPT_DIR))
 from path_setup import PROJECT_ROOT  # noqa: F401  adds backend/ + src/ to sys.path
 from services.generation_metadata_index import (
+    SOURCE_LABEL,
+    SOURCE_TYPE,
     build_rows,
     load_generation,
     write_rows_sqlite,
@@ -60,8 +61,11 @@ def _load_hash_index(conn: sqlite3.Connection) -> dict[str, int]:
 
 
 def _load_existing_processes(conn: sqlite3.Connection) -> set[int]:
-    """Image ids that already have a generation_processes row (any source_type)."""
-    return {r[0] for r in conn.execute("SELECT DISTINCT image_id FROM generation_processes")}
+    """Image IDs already indexed from CivitAI generation envelopes."""
+    return {r[0] for r in conn.execute(
+        "SELECT DISTINCT image_id FROM generation_processes WHERE source_type = ? AND source_label = ?",
+        (SOURCE_TYPE, SOURCE_LABEL),
+    )}
 
 
 # ---------------------------------------------------------------------------
@@ -174,7 +178,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--commit-every", type=int, default=500, help="Commit after N images")
     parser.add_argument("--limit", type=int, default=None, help="Process at most N sidecars")
     parser.add_argument("--rescan", action="store_true",
-                        help="Re-index images that already have a process row")
+                        help="Re-index images that already have a CivitAI envelope process")
     args = parser.parse_args(argv)
 
     if args.library is None:

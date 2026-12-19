@@ -1201,6 +1201,13 @@ class ImageProcessor:
                 self._print_exif_data(exif_data)
 
                 # Compute blurhash while image is open.
+                # 4x4 components (not the legacy 4x3): finer vertical
+                # frequency bands reconstruct the image without the
+                # "cropped" banding of the short form. The legacy
+                # 4x3 string remains in the blurhash column for
+                # backward compatibility with existing rows; see
+                # ImageData.from_db_record for the display-side
+                # preference order.
                 if _blurhash_mod is not None:
                     try:
                         small = img.copy()
@@ -1214,7 +1221,7 @@ class ImageProcessor:
                             for y in range(h)
                         ]
                         self._blurhash = _blurhash_mod.encode(
-                            pixel_rows, components_x=4, components_y=3
+                            pixel_rows, components_x=4, components_y=4
                         )
                     except Exception:
                         pass

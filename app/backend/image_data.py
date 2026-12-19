@@ -20,6 +20,28 @@ from utils.url_helpers import build_civitai_url
 # from datetime import datetime
 
 
+def _resolve_display_blurhash(db_record) -> Optional[str]:
+    """Pick the best blurhash a record carries for display.
+
+    Preference: the 36-char 4x4 string stored under ``json_metadata.blurhash``
+    (computed by the current pipeline) → the legacy ``blurhash`` column
+    (28-char 4x3, produced before 2026-12-19; reads "cropped" because it
+    lacks the fourth frequency row) → nothing. Kept module-level so
+    ``ImageData.from_db_record`` stays a plain dataclass field mapping.
+    """
+    value = getattr(db_record, "blurhash", None)
+    try:
+        payload = db_record.json_metadata
+        block = payload.get("blurhash") if isinstance(payload, dict) else None
+        if isinstance(block, dict):
+            hash_4x4 = str(block.get("4x4") or "").strip()
+            if hash_4x4:
+                return hash_4x4
+    except AttributeError:
+        pass
+    return value
+
+
 @dataclass
 class ImageData:
     """
@@ -227,7 +249,7 @@ class ImageData:
             civitai_data=((db_record.json_metadata or {}).get("civitai", {})),
             civitai_uuid=getattr(db_record, "civitai_uuid", None),
             civitai_hash=getattr(db_record, "civitai_hash", None),
-            blurhash=getattr(db_record, "blurhash", None),
+            blurhash=_resolve_display_blurhash(db_record),
             # getattr: tolerate a database that predates the column.
             metadata_created=(
                 getattr(db_record, "metadata_created", None).isoformat()

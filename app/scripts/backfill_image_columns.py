@@ -58,6 +58,7 @@ from services.metadata_extraction import (
     compute_promoted_columns,
     extract_civitai_nsfw_level,
 )
+from main import _compute_blurhash_4x4
 from services.taxonomy_service import TaxonomyService
 
 from sqlalchemy import text
@@ -133,6 +134,7 @@ class BackfillStats:
     concepts_created: int = 0
     authority_terms_created: int = 0
     authority_terms_reused: int = 0
+    blurhash_videos_skipped: int = 0
     errors: int = 0
     elapsed_seconds: float = 0.0
 
@@ -145,6 +147,7 @@ class BackfillStats:
             f"  Concepts created:      {self.concepts_created}",
             f"  Authority terms new:   {self.authority_terms_created}",
             f"  Authority terms reused:{self.authority_terms_reused}",
+            f"  Videos skipped:        {self.blurhash_videos_skipped}",
             f"  Errors:                {self.errors}",
             f"  Elapsed:               {self.elapsed_seconds:.1f}s",
         ]
@@ -357,9 +360,20 @@ def backfill_image(
     stats: BackfillStats,
     dry_run: bool,
     nsfw_only: bool = False,
+    blurhash_only: bool = False,
 ) -> None:
     """Backfill one image: update columns + create tag observations."""
     stats.images_scanned += 1
+
+    if blurhash_only:
+        _backfill_blurhash(
+            db,
+            image,
+            image_library_path=image_library_path,
+            stats=stats,
+            dry_run=dry_run,
+        )
+        return
 
     sidecar = _load_sidecar(image_library_path, image.file_path)
     payload = _merge_payload(image, sidecar)
@@ -404,7 +418,108 @@ def backfill_image(
     )
 
 
-def run_backfill(*, batch_size: int = 200, dry_run: bool = False, nsfw_only: bool = False) -> BackfillStats:
+# ---------------------------------------------------------------------------
+# Blurhash backfill
+# ---------------------------------------------------------------------------
+
+
+def _backfill_blurhash(
+    db: Session,
+    image: ImageModel,
+    *,
+    image_library_path: str,
+    stats: BackfillStats,
+    dry_run: bool,
+) -> None:
+    """Promote a stored 4x4 hash to the column, or compute one from disk.
+
+    Rows predating the 4x4 pipeline carry a 28-char 4x3 column value while the
+    better 4x4 sits unused in ``json_metadata.blurhash`` — the display
+    pipeline now prefers the 4x4 via ``ImageData._resolve_display_blurhash``,
+    so this only aligns the column for legacy readers. Rows with no hash at
+    all (e.g. CivitAI duplicate-asset imports) get one computed from the
+    library file.
+    """
+    import json
+
+    # json_metadata arrives as a parsed dict via the ORM (JSON column); be
+    # tolerant of a raw JSON string for direct-sqlite users.
+    payload = image.json_metadata
+    if isinstance(payload, str):
+        try:
+            payload = json.loads(payload)
+        except (TypeError, ValueError):
+            payload = {}
+    if not isinstance(payload, dict):
+        payload = {}
+    block = payload.get("blurhash") if isinstance(payload, dict) else None
+    stored_4x4 = str(block.get("4x4") or "").strip() if isinstance(block, dict) else ""
+
+    if stored_4x4 and image.blurhash != stored_4x4:
+        if not dry_run:
+            db.execute(
+                ImageModel.__table__.update()
+                .where(ImageModel.id == image.id)
+                .values(blurhash=stored_4x4)
+            )
+        stats.columns_updated += 1
+        return
+
+    if image.blurhash:
+        return  # already has a (4x4 or up-to-date 4x3) value
+
+    # Nothing stored anywhere: compute from the library file.
+    path = Path(image_library_path) / str(image.file_path)
+    if not path.exists():
+        stats.errors += 1
+        return
+    try:
+        computed = _compute_blurhash_4x4(path)
+    except Exception as exc:  # noqa: BLE001 — per-row isolation
+        # Expected for videos: PIL raises UnidentifiedImageError on containers
+        # it cannot decode. Track separately so the run doesn't report ~3.8k
+        # false errors and exit non-zero.
+        if isinstance(exc, OSError):
+            stats.blurhash_videos_skipped += 1
+            return
+        stats.errors += 1
+        print(f"  ERROR blurhash compute for image {image.id}: {exc}")
+        return
+    if not dry_run:
+        new_payload = dict(payload) if isinstance(payload, dict) else {}
+        new_payload["blurhash"] = {"4x4": computed}
+        db.execute(
+            ImageModel.__table__.update()
+            .where(ImageModel.id == image.id)
+            .values(
+                blurhash=computed,
+                json_metadata=new_payload,  # ORM JSON column takes a dict
+            )
+        )
+    stats.columns_updated += 1
+
+
+def _merge_4x4_into_json(existing_json, computed: str):
+    """Return json_metadata with blurhash.4x4 set, preserving other keys.
+
+    Accepts either a parsed dict (ORM JSON column) or a raw JSON string, and
+    returns the same type it was given.
+    """
+    import json
+
+    was_string = isinstance(existing_json, str)
+    try:
+        payload = json.loads(existing_json) if was_string else existing_json
+    except (TypeError, ValueError):
+        payload = {}
+    if not isinstance(payload, dict):
+        payload = {}
+    payload = dict(payload)
+    payload["blurhash"] = {"4x4": computed}
+    return json.dumps(payload) if was_string else payload
+
+
+def run_backfill(*, batch_size: int = 200, dry_run: bool = False, nsfw_only: bool = False, blurhash_only: bool = False) -> BackfillStats:
     """Run the full backfill across all active images."""
     stats = BackfillStats()
     tax = TaxonomyService()
@@ -415,7 +530,11 @@ def run_backfill(*, batch_size: int = 200, dry_run: bool = False, nsfw_only: boo
     t0 = time.time()
     mode_label = "DRY RUN" if dry_run else "LIVE"
     print(f"\n{'=' * 60}")
-    scope = "CivitAI NSFW levels" if nsfw_only else "image columns + tag observations"
+    scope = (
+        "blurhash alignment"
+        if blurhash_only
+        else ("CivitAI NSFW levels" if nsfw_only else "image columns + tag observations")
+    )
     print(f"  Backfill {scope} ({mode_label})")
     print(f"  Image library: {image_library_path}")
     print(f"  Batch size:    {batch_size}")
@@ -423,7 +542,7 @@ def run_backfill(*, batch_size: int = 200, dry_run: bool = False, nsfw_only: boo
 
     with SessionLocal() as db:
         # Ensure columns/tables exist before querying
-        if not nsfw_only:
+        if not (nsfw_only or blurhash_only):
             _ensure_schema()
 
         filters = [ImageModel.image_status == "active"]
@@ -461,6 +580,7 @@ def run_backfill(*, batch_size: int = 200, dry_run: bool = False, nsfw_only: boo
                             stats=stats,
                             dry_run=dry_run,
                             nsfw_only=nsfw_only,
+                            blurhash_only=blurhash_only,
                         )
                         db.flush()
                         if dry_run:
@@ -519,9 +639,23 @@ def main() -> None:
         action="store_true",
         help="Backfill only missing CivitAI NSFW levels; do not process tags or other metadata.",
     )
+    parser.add_argument(
+        "--blurhash-only",
+        action="store_true",
+        help=(
+            "Align blurhash columns only: promote stored 4x4 hashes to the "
+            "legacy column and compute hashes for rows that have none. No "
+            "tags or other metadata are touched."
+        ),
+    )
     args = parser.parse_args()
 
-    stats = run_backfill(batch_size=args.batch, dry_run=args.dry_run, nsfw_only=args.nsfw_only)
+    stats = run_backfill(
+        batch_size=args.batch,
+        dry_run=args.dry_run,
+        nsfw_only=args.nsfw_only,
+        blurhash_only=args.blurhash_only,
+    )
     if stats.errors:
         sys.exit(1)
 

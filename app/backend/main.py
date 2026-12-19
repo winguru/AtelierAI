@@ -3157,6 +3157,23 @@ def _ingest_civitai_duplicate_asset(
         except Exception:
             pass
 
+        # Compute a local blurhash for the duplicate asset. The regular
+        # ingest path does this via ImageProcessor; this path builds its
+        # ImageModel directly and previously stored no hash at all, so
+        # these rows fell back to CivitAI's server-side hash in the UI and
+        # visibly differed from their byte-identical twins. Fail-open:
+        # a blurhash is cosmetic and must never block a duplicate import.
+        local_blurhash: Optional[str] = None
+        try:
+            local_blurhash = _compute_blurhash_4x4(absolute_target)
+        except Exception:  # noqa: BLE001 — cosmetic value, never block ingest
+            local_blurhash = None
+        if local_blurhash:
+            # Persist in the blurhash.4x4 JSON block alongside the column so
+            # the display pipeline's 4x4 preference (ImageData.from_db_record)
+            # and legacy column readers agree.
+            json_metadata["blurhash"] = {"4x4": local_blurhash}
+
         # Create the ImageModel record
         new_image = ImageModel(
             file_path=relative_file_path,
@@ -3169,6 +3186,7 @@ def _ingest_civitai_duplicate_asset(
             mimetype=mimetype,
             date_created=datetime.fromtimestamp(stat.st_ctime),
             date_modified=datetime.fromtimestamp(stat.st_mtime),
+            blurhash=local_blurhash,
             artist_id=None,
             source_url=prepared.source_url,
             source_site="civitai",

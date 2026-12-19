@@ -22,18 +22,22 @@ def extract_generation_software(payload: dict[str, Any]) -> Optional[str]:
 
 def extract_civitai_nsfw_level(payload: dict[str, Any]) -> Optional[int]:
     """Extract CivitAI nsfwLevel integer from a merged payload."""
-    civitai = payload.get("civitai_data") or payload.get("civitai") or {}
-    if not isinstance(civitai, dict):
-        return None
+    envelope = payload.get("civitai_data")
+    envelope = envelope if isinstance(envelope, dict) else {}
+    normalized = envelope.get("normalized")
+    normalized = normalized if isinstance(normalized, dict) else {}
+    legacy = payload.get("civitai")
+    legacy = legacy if isinstance(legacy, dict) else {}
 
-    for source in (civitai, civitai.get("image") or {}):
+    for source in (normalized.get("image"), envelope, envelope.get("image"), legacy, legacy.get("image")):
         if not isinstance(source, dict):
             continue
-        raw = source.get("nsfwLevel")
-        if isinstance(raw, int):
-            return raw
-        if isinstance(raw, str) and raw.strip().isdigit():
-            return int(raw.strip())
+        for key in ("nsfw_level", "nsfwLevel"):
+            raw = source.get(key)
+            if isinstance(raw, int) and not isinstance(raw, bool):
+                return raw
+            if isinstance(raw, str) and raw.strip().isdigit():
+                return int(raw.strip())
     return None
 
 

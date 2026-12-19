@@ -22,6 +22,7 @@ Usage
     python scripts/backfill_image_columns.py --dry-run     # preview
     python scripts/backfill_image_columns.py                # run for real
     python scripts/backfill_image_columns.py --batch 500    # custom batch size
+    python scripts/backfill_image_columns.py --nsfw-only --dry-run  # preview ratings only
 """
 
 from __future__ import annotations
@@ -30,26 +31,24 @@ import argparse
 import json
 import sys
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
 from path_setup import PROJECT_ROOT  # noqa: F401  (side effect: adds repo paths)
 
-from sqlalchemy import func
+from sqlalchemy import and_, func, or_
 from sqlalchemy.orm import Session
 
 from config import IMAGE_LIBRARY_PATH
 from database import SessionLocal, engine
 from models import (
     AuthorityTerm,
-    Concept,
     ImageConceptObservation,
     ImageModel,
     ObservationCertainty,
     ObservationSource,
-    TagAuthority,
 )
 
 # Import services using paths that match how backend/ modules import each other.
@@ -58,10 +57,6 @@ from services.gallery_tag_service import GalleryTagService
 from services.metadata_extraction import (
     compute_promoted_columns,
     extract_civitai_nsfw_level,
-    extract_generation_software,
-    detect_a1111_features,
-    detect_comfyui,
-    detect_generation_prompt,
 )
 from services.taxonomy_service import TaxonomyService
 
@@ -208,8 +203,7 @@ class _TermCache:
 
     def __init__(self) -> None:
         self._authorities: dict[str, int] = {}
-        self._terms: dict[tuple[int, str], int] = {}  # (authority_id, normalized_name) -> term_id
-        self._concepts: dict[str, int] = {}  # normalized_name -> concept_id
+        self._terms: dict[tuple[int, str], tuple[int, Optional[int]]] = {}
 
     def get_authority_id(self, db: Session, tax: TaxonomyService, name: str) -> int:
         key = name.lower().strip()
@@ -226,10 +220,10 @@ class _TermCache:
         authority_id: int,
         tag_name: str,
         stats: BackfillStats,
-    ) -> tuple[int, int]:
+    ) -> tuple[int, Optional[int]]:
         """Return (authority_term_id, concept_id) for a tag name + authority.
 
-        Creates AuthorityTerm and Concept as needed.
+        Creates an unlinked AuthorityTerm when needed; never creates concepts.
         """
         normalized = tax.normalize_text(tag_name)
         if not normalized:
@@ -237,11 +231,8 @@ class _TermCache:
 
         cache_key = (authority_id, normalized)
         if cache_key in self._terms:
-            term_id = self._terms[cache_key]
-            # Look up concept_id from our concept cache or DB
-            concept_id = self._resolve_concept_for_term(db, tax, term_id, normalized, stats)
             stats.authority_terms_reused += 1
-            return term_id, concept_id
+            return self._terms[cache_key]
 
         # Check DB for existing term
         existing = (
@@ -254,65 +245,25 @@ class _TermCache:
         )
 
         if existing is not None:
-            self._terms[cache_key] = existing.id
-            concept_id = self._resolve_concept_for_term(db, tax, existing.id, normalized, stats, existing)
+            self._terms[cache_key] = (existing.id, existing.concept_id)
             stats.authority_terms_reused += 1
-            return existing.id, concept_id
-
-        # Create new term — need a concept first
-        concept_id = self._get_or_create_concept(db, tax, normalized, stats)
+            return self._terms[cache_key]
 
         now = datetime.now(timezone.utc)
         term = AuthorityTerm(
             authority_id=authority_id,
             external_name=tag_name.strip(),
             normalized_external_name=normalized,
-            concept_id=concept_id,
+            concept_id=None,
             created_at=now,
             updated_at=now,
             last_seen_at=now,
         )
         db.add(term)
         db.flush()
-        self._terms[cache_key] = term.id
+        self._terms[cache_key] = (term.id, None)
         stats.authority_terms_created += 1
-        return term.id, concept_id
-
-    def _resolve_concept_for_term(
-        self,
-        db: Session,
-        tax: TaxonomyService,
-        term_id: int,
-        normalized_name: str,
-        stats: BackfillStats,
-        term_obj: Optional[AuthorityTerm] = None,
-    ) -> int:
-        """Return concept_id for a term, creating if needed."""
-        if term_obj is None:
-            term_obj = db.query(AuthorityTerm).get(term_id)
-        if term_obj is not None and term_obj.concept_id is not None:
-            return term_obj.concept_id
-
-        # Term has no concept — create one and link it
-        concept_id = self._get_or_create_concept(db, tax, normalized_name, stats)
-        if term_obj is not None:
-            term_obj.concept_id = concept_id
-            db.flush()
-        return concept_id
-
-    def _get_or_create_concept(
-        self, db: Session, tax: TaxonomyService, normalized_name: str, stats: BackfillStats
-    ) -> int:
-        if normalized_name in self._concepts:
-            return self._concepts[normalized_name]
-
-        concept = tax.get_or_create_concept(db, normalized_name)
-        self._concepts[normalized_name] = concept.id
-        # Check if this was newly created (no existing rows before flush)
-        if concept.id is not None:
-            # We count only truly new ones; get_or_create_concept might return existing
-            stats.concepts_created += 1
-        return concept.id
+        return self._terms[cache_key]
 
 
 def _create_observations(
@@ -326,7 +277,8 @@ def _create_observations(
 ) -> None:
     """Create image_concept_observations for all tags across sources."""
     now = datetime.now(timezone.utc)
-    _seen_obs: set[tuple[int, int, int]] = set()
+    seen_terms: set[int] = set()
+    seen_concepts: set[tuple[int, int]] = set()
 
     for source, tag_names in tags_by_source.items():
         if not tag_names:
@@ -345,27 +297,30 @@ def _create_observations(
             except ValueError:
                 continue
 
-            # Track (image_id, concept_id, authority_id) tuples we've
-            # already queued in this session to avoid flush-time constraint
-            # violations when multiple tag strings map to the same concept.
-            obs_key = (image_id, concept_id, authority_id)
-            if obs_key in _seen_obs:
+            concept_key = (concept_id, authority_id) if concept_id is not None else None
+            if term_id in seen_terms or (concept_key is not None and concept_key in seen_concepts):
                 stats.observations_skipped += 1
                 continue
 
-            # Check DB for pre-existing observation (from previous run)
+            conditions = [ImageConceptObservation.authority_term_id == term_id]
+            if concept_id is not None:
+                conditions.append(and_(
+                    ImageConceptObservation.concept_id == concept_id,
+                    ImageConceptObservation.authority_id == authority_id,
+                ))
             existing = (
                 db.query(ImageConceptObservation.id)
                 .filter(
                     ImageConceptObservation.image_id == image_id,
-                    ImageConceptObservation.concept_id == concept_id,
-                    ImageConceptObservation.authority_id == authority_id,
+                    or_(*conditions),
                 )
                 .first()
             )
             if existing is not None:
                 stats.observations_skipped += 1
-                _seen_obs.add(obs_key)
+                seen_terms.add(term_id)
+                if concept_key is not None:
+                    seen_concepts.add(concept_key)
                 continue
 
             if not dry_run:
@@ -381,7 +336,9 @@ def _create_observations(
                     created_at=now,
                     updated_at=now,
                 ))
-            _seen_obs.add(obs_key)
+            seen_terms.add(term_id)
+            if concept_key is not None:
+                seen_concepts.add(concept_key)
             stats.observations_created += 1
 
 
@@ -399,12 +356,22 @@ def backfill_image(
     term_cache: _TermCache,
     stats: BackfillStats,
     dry_run: bool,
+    nsfw_only: bool = False,
 ) -> None:
     """Backfill one image: update columns + create tag observations."""
     stats.images_scanned += 1
 
     sidecar = _load_sidecar(image_library_path, image.file_path)
     payload = _merge_payload(image, sidecar)
+    if nsfw_only:
+        level = extract_civitai_nsfw_level(payload)
+        if image.civitai_nsfw_level is None and level is not None:
+            if not dry_run:
+                db.query(ImageModel).filter(ImageModel.id == image.id).update(
+                    {"civitai_nsfw_level": level}, synchronize_session="fetch"
+                )
+            stats.columns_updated += 1
+        return
     exif = payload.get("exif_data") or {}
     if not isinstance(exif, dict):
         exif = {}
@@ -437,7 +404,7 @@ def backfill_image(
     )
 
 
-def run_backfill(*, batch_size: int = 200, dry_run: bool = False) -> BackfillStats:
+def run_backfill(*, batch_size: int = 200, dry_run: bool = False, nsfw_only: bool = False) -> BackfillStats:
     """Run the full backfill across all active images."""
     stats = BackfillStats()
     tax = TaxonomyService()
@@ -448,57 +415,72 @@ def run_backfill(*, batch_size: int = 200, dry_run: bool = False) -> BackfillSta
     t0 = time.time()
     mode_label = "DRY RUN" if dry_run else "LIVE"
     print(f"\n{'=' * 60}")
-    print(f"  Backfill image columns + tag observations ({mode_label})")
+    scope = "CivitAI NSFW levels" if nsfw_only else "image columns + tag observations"
+    print(f"  Backfill {scope} ({mode_label})")
     print(f"  Image library: {image_library_path}")
     print(f"  Batch size:    {batch_size}")
     print(f"{'=' * 60}\n")
 
     with SessionLocal() as db:
         # Ensure columns/tables exist before querying
-        _ensure_schema()
+        if not nsfw_only:
+            _ensure_schema()
 
-        total = (
-            db.query(func.count(ImageModel.id))
-            .filter(ImageModel.image_status == "active")
-            .scalar()
-        ) or 0
-        print(f"Total active images: {total}")
+        filters = [ImageModel.image_status == "active"]
+        if nsfw_only:
+            filters.append(ImageModel.civitai_nsfw_level.is_(None))
+        total = db.query(func.count(ImageModel.id)).filter(*filters).scalar() or 0
+        print(f"Total candidate images: {total}")
 
-        offset = 0
-        while offset < total:
-            images = (
-                db.query(ImageModel)
-                .filter(ImageModel.image_status == "active")
-                .order_by(ImageModel.id)
-                .offset(offset)
-                .limit(batch_size)
-                .all()
-            )
+        last_id = 0
+        processed = 0
+        while True:
+            images = (db.query(ImageModel)
+                      .filter(*filters, ImageModel.id > last_id)
+                      .order_by(ImageModel.id)
+                      .limit(batch_size)
+                      .all())
             if not images:
                 break
+            last_id = images[-1].id
 
             for image in images:
+                image_id, image_name = image.id, image.file_name
+                before_image = vars(stats).copy()
                 try:
-                    backfill_image(
-                        db, image,
-                        image_library_path=image_library_path,
-                        gallery_tag_svc=gallery_tag_svc,
-                        tax=tax,
-                        term_cache=term_cache,
-                        stats=stats,
-                        dry_run=dry_run,
-                    )
+                    connection = db.connection()
+                    if connection.dialect.name == "sqlite" and not connection.connection.driver_connection.in_transaction:
+                        connection.exec_driver_sql("BEGIN")
+                    with db.begin_nested() as savepoint:
+                        backfill_image(
+                            db, image,
+                            image_library_path=image_library_path,
+                            gallery_tag_svc=gallery_tag_svc,
+                            tax=tax,
+                            term_cache=term_cache,
+                            stats=stats,
+                            dry_run=dry_run,
+                            nsfw_only=nsfw_only,
+                        )
+                        db.flush()
+                        if dry_run:
+                            savepoint.rollback()
+                    if dry_run:
+                        term_cache = _TermCache()
                 except Exception as exc:
+                    vars(stats).update(before_image)
+                    stats.images_scanned += 1
                     stats.errors += 1
-                    print(f"  ERROR image {image.id} ({image.file_name}): {exc}")
+                    term_cache = _TermCache()
+                    print(f"  ERROR image {image_id} ({image_name}): {exc}")
 
             if not dry_run:
                 db.commit()
 
-            offset += batch_size
-            pct = min(100, int(offset / total * 100)) if total else 100
+            processed += len(images)
+            pct = min(100, int(processed / total * 100)) if total else 100
             print(
-                f"  Progress: {min(offset, total)}/{total} ({pct}%) "
+                f"  Progress: {processed}/{total} ({pct}%) "
                 f"| obs: {stats.observations_created} | cols: {stats.columns_updated}"
             )
 
@@ -532,9 +514,14 @@ def main() -> None:
         default=200,
         help="Number of images per batch commit (default: 200).",
     )
+    parser.add_argument(
+        "--nsfw-only",
+        action="store_true",
+        help="Backfill only missing CivitAI NSFW levels; do not process tags or other metadata.",
+    )
     args = parser.parse_args()
 
-    stats = run_backfill(batch_size=args.batch, dry_run=args.dry_run)
+    stats = run_backfill(batch_size=args.batch, dry_run=args.dry_run, nsfw_only=args.nsfw_only)
     if stats.errors:
         sys.exit(1)
 

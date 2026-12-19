@@ -202,6 +202,203 @@ class TestDeriveNormalized:
         assert "tags" not in n
         assert "post" not in n
 
+    def test_promoted_nsfw_level_uses_normalized_image(self):
+        from services.metadata_extraction import compute_promoted_columns
+
+        normalized = env.derive_normalized({"image.get": [_image_envelope()]})
+        payload = {"civitai_data": {"normalized": normalized}}
+        assert compute_promoted_columns(payload)["civitai_nsfw_level"] == 16
+
+    def test_promoted_nsfw_level_falls_back_to_legacy_metadata(self):
+        from services.metadata_extraction import extract_civitai_nsfw_level
+
+        cases = [
+            ({"civitai": {"nsfwLevel": 1}}, 1),
+            ({"civitai": {"image": {"nsfwLevel": " 2 "}}}, 2),
+            ({"civitai_data": {"image": {"nsfwLevel": 4}}}, 4),
+            ({"civitai_data": {"normalized": {}}, "civitai": {"nsfwLevel": 8}}, 8),
+            ({"civitai_data": {"normalized": {"image": {"nsfw_level": None}}},
+              "civitai": {"nsfwLevel": 16}}, 16),
+            ({"civitai_data": {"normalized": {"image": {"nsfw_level": 0}}}}, 0),
+            ({"civitai_data": {"normalized": "invalid"}, "civitai": {"nsfwLevel": True}}, None),
+        ]
+        for payload, expected in cases:
+            assert extract_civitai_nsfw_level(payload) == expected
+
+    def test_sidecar_backfill_fills_only_missing_rating(self, tmp_path, monkeypatch):
+        from types import SimpleNamespace
+
+        from database import Base
+        from models import ImageModel
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import Session
+
+        monkeypatch.syspath_prepend(str(Path(__file__).resolve().parent.parent / "scripts"))
+        from backfill_image_columns import (
+            BackfillStats,
+            _load_sidecar,
+            _merge_payload,
+            backfill_image,
+        )
+        from services.metadata_extraction import compute_promoted_columns
+
+        engine = create_engine("sqlite:///:memory:")
+        Base.metadata.create_all(engine)
+        sidecar = {"civitai_data": {"normalized": {"image": {"nsfw_level": 16}}}}
+        (tmp_path / "missing.json").write_text(json.dumps(sidecar), encoding="utf-8")
+        (tmp_path / "existing.json").write_text(json.dumps(sidecar), encoding="utf-8")
+        with Session(engine) as db:
+            missing = ImageModel(file_path="missing.png", file_name="missing.png", file_hash="missing",
+                                 user_nsfw_rating="pg", user_nsfw_safety_class="safe")
+            existing = ImageModel(file_path="existing.png", file_name="existing.png", file_hash="existing",
+                                  civitai_nsfw_level=2)
+            db.add_all([missing, existing])
+            db.flush()
+            loaded = _load_sidecar(str(tmp_path), missing.file_path)
+            assert compute_promoted_columns(_merge_payload(missing, loaded))["civitai_nsfw_level"] == 16
+            tag_service = SimpleNamespace(extract_image_scope_tag_names=lambda *args, **kwargs: {})
+            taxonomy = SimpleNamespace(normalize_text=lambda value: value)
+            for image in (missing, existing):
+                backfill_image(db, image, image_library_path=str(tmp_path), gallery_tag_svc=tag_service,
+                               tax=taxonomy, term_cache=None, stats=BackfillStats(), dry_run=False)
+            db.refresh(missing)
+            db.refresh(existing)
+            assert missing.civitai_nsfw_level == 16
+            assert existing.civitai_nsfw_level == 2
+            assert (missing.user_nsfw_rating, missing.user_nsfw_safety_class) == ("pg", "safe")
+
+            missing.civitai_nsfw_level = None
+            db.flush()
+
+            def unexpected_tags(*args, **kwargs):
+                raise AssertionError("NSFW-only mode must not process tags")
+
+            tag_service.extract_image_scope_tag_names = unexpected_tags
+            for dry_run in (True, False):
+                stats = BackfillStats()
+                backfill_image(db, missing, image_library_path=str(tmp_path), gallery_tag_svc=tag_service,
+                               tax=taxonomy, term_cache=None, stats=stats, dry_run=dry_run, nsfw_only=True)
+                db.refresh(missing)
+                assert missing.civitai_nsfw_level == (None if dry_run else 16)
+                assert stats.columns_updated == 1
+        engine.dispose()
+
+    def test_tag_backfill_reuses_existing_authority_term_without_creating_concepts(self, monkeypatch):
+        from database import Base
+        from models import AuthorityTerm, Concept, ImageConceptObservation, ImageModel, TagAuthority
+        from services.taxonomy_service import TaxonomyService
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import Session
+
+        monkeypatch.syspath_prepend(str(Path(__file__).resolve().parent.parent / "scripts"))
+        from backfill_image_columns import BackfillStats, _TermCache, _create_observations
+
+        engine = create_engine("sqlite:///:memory:")
+        Base.metadata.create_all(engine)
+        with Session(engine) as db:
+            image = ImageModel(file_path="tag.png", file_name="tag.png", file_hash="tag")
+            authority = TagAuthority(name="danbooru")
+            db.add_all([image, authority])
+            db.flush()
+            term = AuthorityTerm(authority_id=authority.id, external_name="existing",
+                                 normalized_external_name="existing")
+            db.add(term)
+            db.flush()
+            db.add(ImageConceptObservation(image_id=image.id, authority_id=authority.id,
+                                           authority_term_id=term.id, is_present=False))
+            db.flush()
+
+            stats = BackfillStats()
+            _create_observations(db, image.id, {"danbooru": {"existing", "new one", "another"}},
+                                 _TermCache(), TaxonomyService(), stats, False)
+            db.flush()
+            observations = db.query(ImageConceptObservation).filter_by(image_id=image.id).all()
+            assert len(observations) == 3
+            assert db.query(Concept).count() == 0
+            assert all(observation.concept_id is None for observation in observations)
+            assert db.query(ImageConceptObservation).filter_by(authority_term_id=term.id).one().is_present is False
+            assert stats.observations_skipped == 1
+        engine.dispose()
+
+    def test_backfill_recovers_after_failed_image(self, tmp_path, monkeypatch):
+        from database import Base
+        from models import ImageModel
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import sessionmaker
+
+        monkeypatch.syspath_prepend(str(Path(__file__).resolve().parent.parent / "scripts"))
+        import backfill_image_columns as backfill
+
+        engine = create_engine("sqlite:///:memory:")
+        Base.metadata.create_all(engine)
+        sessions = sessionmaker(bind=engine)
+        with sessions() as db:
+            db.add_all([
+                ImageModel(file_path=f"{name}.png", file_name=f"{name}.png", file_hash=name,
+                           image_status="active")
+                for name in ("first", "failure", "last")
+            ])
+            db.commit()
+
+        def fake_backfill(db, image, *, stats, **kwargs):
+            stats.images_scanned += 1
+            if image.file_name == "failure.png":
+                db.add(ImageModel(file_path="first.png", file_name="duplicate.png", file_hash="duplicate"))
+                db.flush()
+            image.civitai_nsfw_level = 16
+            stats.columns_updated += 1
+
+        monkeypatch.setattr(backfill, "SessionLocal", sessions)
+        monkeypatch.setattr(backfill, "_ensure_schema", lambda: None)
+        monkeypatch.setattr(backfill, "backfill_image", fake_backfill)
+        monkeypatch.setattr(backfill, "IMAGE_LIBRARY_PATH", str(tmp_path))
+        stats = backfill.run_backfill(batch_size=10, nsfw_only=True)
+        with sessions() as db:
+            values = {row.file_name: row.civitai_nsfw_level for row in db.query(ImageModel)}
+        assert values == {"first.png": 16, "failure.png": None, "last.png": 16}
+        assert (stats.images_scanned, stats.columns_updated, stats.errors) == (3, 2, 1)
+        engine.dispose()
+
+    def test_nsfw_preview_does_not_change_schema_or_rows(self, tmp_path, monkeypatch):
+        from database import Base
+        from models import ImageModel
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import sessionmaker
+
+        monkeypatch.syspath_prepend(str(Path(__file__).resolve().parent.parent / "scripts"))
+        import backfill_image_columns as backfill
+
+        engine = create_engine("sqlite:///:memory:")
+        Base.metadata.create_all(engine)
+        sessions = sessionmaker(bind=engine)
+        with sessions() as db:
+            db.add_all([
+                ImageModel(file_path=f"preview{number}.png", file_name=f"preview{number}.png",
+                           file_hash=f"preview{number}", image_status="active")
+                for number in range(3)
+            ])
+            db.commit()
+        for number in range(3):
+            (tmp_path / f"preview{number}.json").write_text(json.dumps({
+                "civitai_data": {"normalized": {"image": {"nsfw_level": 16}}},
+            }), encoding="utf-8")
+
+        def unexpected_schema_change():
+            raise AssertionError("NSFW-only dry run must not change the schema")
+
+        monkeypatch.setattr(backfill, "SessionLocal", sessions)
+        monkeypatch.setattr(backfill, "_ensure_schema", unexpected_schema_change)
+        monkeypatch.setattr(backfill, "IMAGE_LIBRARY_PATH", str(tmp_path))
+        stats = backfill.run_backfill(batch_size=1, dry_run=True, nsfw_only=True)
+        with sessions() as db:
+            assert all(image.civitai_nsfw_level is None for image in db.query(ImageModel))
+        assert (stats.columns_updated, stats.errors) == (3, 0)
+        stats = backfill.run_backfill(batch_size=1, nsfw_only=True)
+        with sessions() as db:
+            assert all(image.civitai_nsfw_level == 16 for image in db.query(ImageModel))
+        assert (stats.columns_updated, stats.errors) == (3, 0)
+        engine.dispose()
+
     def test_trpc_envelope_unwrapping(self):
         # Envelopes may store the full tRPC wire shape; derivation unwraps.
         n = env.derive_normalized(

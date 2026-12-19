@@ -2,6 +2,13 @@
 
 ## Design Decisions
 
+### CivitAI NSFW level promotion
+`metadata_extraction.extract_civitai_nsfw_level` reads the normalized sidecar
+envelope at `civitai_data.normalized.image.nsfw_level` first, then falls back
+to legacy `civitai_data` and `civitai` fields. A partial envelope must not hide
+a valid legacy rating. Safety classes are derived from the CivitAI level; the
+user NSFW columns are overrides, not a destination for imported ratings.
+
 ### ImageData DTO does not include all DB columns
 `ImageData.from_db_record()` does NOT include `user_tags`, `user_nsfw_rating`, `user_nsfw_safety_class`, etc. These are injected separately in `_load_display_image_items()`. When adding new DB columns that need to appear in the image list API, both `from_db_record()` (for the DTO) and `_load_display_image_items()` (for the merge) may need updates.
 

@@ -2,6 +2,19 @@
 
 ## Design Decisions
 
+### Gallery change invalidation
+SQLite image and related metadata changes are recorded transactionally in the
+bounded `gallery_image_changes` journal by `services/image_changes.py`.
+Shared metadata edits and uninstrumented external commits use a global-resync
+event. `/api/images/state` exposes the database identity and revision;
+`/api/images/changes` exposes bounded incremental results and signals stale
+cursors. Both server cache implementations observe that revision before cache
+reads and ETag generation. The original gallery and Gallery Lab requery on
+revision changes when auto-refresh is enabled, preserving selection; Lab also
+restores scroll and keeps fullscreen media playback intact. Direct sidecar edits
+outside AtelierAI require a rescan. Non-SQLite databases do not currently have
+an external-change feed.
+
 ### CivitAI NSFW level promotion
 `metadata_extraction.extract_civitai_nsfw_level` reads the normalized sidecar
 envelope at `civitai_data.normalized.image.nsfw_level` first, then falls back

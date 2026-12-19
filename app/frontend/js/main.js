@@ -236,6 +236,7 @@ document.addEventListener('DOMContentLoaded', () => {
         artistNames: [],
         collections: [],
         imagesStateSignature: null,
+        imagesChangeToken: null,
         selectedKey: null,
         selectedKeys: new Set(),
         lastSelectionAnchorKey: null,
@@ -5858,15 +5859,19 @@ document.addEventListener('DOMContentLoaded', () => {
     const FILTER_OPTIONS_MEMO_TTL_MS = 120_000;
     let filterOptionsMemo = null; // { payload, expiresAt }
     let filterOptionsInflight = null; // Promise
+    let filterOptionsInflightEpoch = -1;
+    let filterOptionsEpoch = 0;
+    let filterOptionsRefreshTimer = null;
 
     function fetchFilterOptions() {
         if (filterOptionsMemo && Date.now() < filterOptionsMemo.expiresAt) {
             return Promise.resolve(filterOptionsMemo.payload);
         }
-        if (filterOptionsInflight) {
+        if (filterOptionsInflight && filterOptionsInflightEpoch === filterOptionsEpoch) {
             return filterOptionsInflight;
         }
-        filterOptionsInflight = (async () => {
+        const requestEpoch = filterOptionsEpoch;
+        const request = (async () => {
             try {
                 const response = await fetch('/api/filters/options');
                 const result = await response.json();
@@ -5886,13 +5891,16 @@ document.addEventListener('DOMContentLoaded', () => {
                     artistNames: Array.isArray(result?.artist_names) ? result.artist_names : [],
                     collectionNames: Array.isArray(result?.collection_names) ? result.collection_names : [],
                 };
+                if (requestEpoch !== filterOptionsEpoch) return fetchFilterOptions();
                 filterOptionsMemo = { payload, expiresAt: Date.now() + FILTER_OPTIONS_MEMO_TTL_MS };
                 return payload;
             } finally {
-                filterOptionsInflight = null;
+                if (filterOptionsInflight === request) filterOptionsInflight = null;
             }
         })();
-        return filterOptionsInflight;
+        filterOptionsInflight = request;
+        filterOptionsInflightEpoch = requestEpoch;
+        return request;
     }
 
     function formatBytes(bytes) {
@@ -7620,20 +7628,32 @@ document.addEventListener('DOMContentLoaded', () => {
         _appendNsfwVisibilityParams(params);
         const queryString = params.toString();
         const url = queryString ? `/api/images/state?${queryString}` : '/api/images/state';
-        const response = await fetch(url);
+        const response = await fetch(url, { cache: 'no-store' });
         const result = await response.json();
         if (!response.ok) {
             throw new Error(result.detail || `HTTP ${response.status}`);
         }
         const count = Number(result.count) || 0;
         const latestId = Number(result.latest_id) || 0;
+        const changeToken = result.change_instance && result.change_revision != null
+            ? `${result.change_instance}:${result.change_revision}` : null;
+        if (state.imagesChangeToken !== null && changeToken !== state.imagesChangeToken) {
+            filterOptionsMemo = null;
+            filterOptionsEpoch += 1;
+            if (filterOptionsRefreshTimer !== null) clearTimeout(filterOptionsRefreshTimer);
+            filterOptionsRefreshTimer = setTimeout(() => {
+                filterOptionsRefreshTimer = null;
+                if (advancedFiltersPanel?.open) void hydrateFilterOptionsInBackground();
+            }, 2000);
+        }
+        state.imagesChangeToken = changeToken;
         state.totalImageCount = count;
         state.runtimeWarnings = Array.isArray(result.warnings) ? result.warnings : [];
         state.mediaCapabilities = result.capabilities && typeof result.capabilities === 'object'
             ? result.capabilities
             : null;
         renderRuntimeWarnings();
-        return `${count}:${latestId}`;
+        return `${count}:${latestId}:${changeToken ?? ''}`;
     }
 
     async function fetchImageStatusCounts() {
@@ -7783,11 +7803,10 @@ document.addEventListener('DOMContentLoaded', () => {
             !state.serverFilterMode
             && state.selectedKey
             && !availableKeys.has(state.selectedKey)
-            && state.galleryRefreshInFlight
             && state.hasMore
         );
 
-        if (!state.serverFilterMode) {
+        if (!state.serverFilterMode && !state.galleryRefreshInFlight && !state.hasMore) {
             state.selectedKeys = new Set(
                 [...state.selectedKeys].filter((key) => availableKeys.has(key) || key === state.selectedKey)
             );
@@ -10499,9 +10518,14 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     }
 
+    advancedFiltersPanel?.addEventListener('toggle', () => {
+        if (advancedFiltersPanel.open && !filterOptionsMemo) void hydrateFilterOptionsInBackground();
+    });
+
     async function resetAndLoadImages(options = {}) {
         const preserveSelection = options.preserveSelection === true;
         const showRefreshUi = options.showRefreshUi !== false;
+        const previousScrollTop = galleryGrid.scrollTop;
         const previousSelectedKey = preserveSelection
             ? (state.fullscreenSelectedKey || state.selectedKey)
             : null;
@@ -10560,7 +10584,9 @@ document.addEventListener('DOMContentLoaded', () => {
             state.imagesStateSignature = await fetchImagesStateSignature();
             await loadNextPage({ recomputeFilter: false });
             await applyFilter({ ensureSearchCoverage: true });
-            if (preserveSelection && state.selectedKey) {
+            if (!showRefreshUi) {
+                galleryGrid.scrollTop = previousScrollTop;
+            } else if (preserveSelection && state.selectedKey) {
                 const activeTile = galleryGrid.querySelector(`.tile[data-key="${CSS.escape(state.selectedKey)}"]`);
                 if (activeTile) {
                     activeTile.scrollIntoView({ block: 'nearest', inline: 'nearest' });
@@ -10573,12 +10599,6 @@ document.addEventListener('DOMContentLoaded', () => {
                 showDetails(null);
             }
         } finally {
-            try {
-                state.imagesStateSignature = await fetchImagesStateSignature();
-            } catch {
-                // Ignore state-signature errors and keep gallery usable.
-            }
-
             if (showRefreshUi) {
                 refreshBtn.disabled = false;
                 refreshBtn.textContent = 'Refresh';
@@ -10591,7 +10611,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     async function maybeAutoRefreshGallery(options = {}) {
         const preserveSelection = options.preserveSelection !== false;
-        if (!state.autoRefreshEnabled) {
+        if (!state.autoRefreshEnabled || state.galleryRefreshInFlight) {
             return;
         }
 

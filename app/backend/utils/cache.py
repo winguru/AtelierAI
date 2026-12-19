@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from fastapi import Request
+from services.image_changes import CacheFillGuard, CacheRevisionObserver
 from sqlalchemy import event
 from sqlalchemy.orm import Session
 
@@ -55,6 +56,14 @@ _search_cache_lock = threading.RLock()
 _search_cache_version = 0
 _gallery_cache_version = 0  # Only bumped on image-affecting changes
 _search_cache: dict[str, _SearchCacheEntry] = {}
+_gallery_change_observer = CacheRevisionObserver()
+_gallery_cache_fill_guard = CacheFillGuard()
+
+
+def _sync_gallery_change_revision() -> str | None:
+    from database import engine
+
+    return _gallery_change_observer.observe(engine, _invalidate_search_cache)
 
 
 def _normalize_cache_list(values: Optional[list[str]]) -> list[str]:
@@ -69,6 +78,7 @@ def _normalize_cache_list(values: Optional[list[str]]) -> list[str]:
 def _build_search_cache_key(kind: str, *, payload: dict[str, Any]) -> str:
     canonical_payload = {key: value for key, value in payload.items()}
     canonical_payload["kind"] = kind
+    canonical_payload["gallery_change_revision"] = _sync_gallery_change_revision()
     return json.dumps(
         canonical_payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True
     )
@@ -98,13 +108,16 @@ def _invalidate_search_cache(reason: str = "unspecified") -> None:
 
 
 def _search_cache_get(key: str) -> Optional[Any]:
+    _sync_gallery_change_revision()
     now = time.monotonic()
     with _search_cache_lock:
         entry = _search_cache.get(key)
         if entry is None:
+            _gallery_cache_fill_guard.record_miss(key, _search_cache_version)
             return None
         if entry.version != _search_cache_version or entry.expires_at_monotonic <= now:
             _search_cache.pop(key, None)
+            _gallery_cache_fill_guard.record_miss(key, _search_cache_version)
             return None
         return entry.value
 
@@ -112,6 +125,7 @@ def _search_cache_get(key: str) -> Optional[Any]:
 def _search_cache_put(
     key: str, value: Any, *, ttl_seconds: Optional[float] = None
 ) -> None:
+    _sync_gallery_change_revision()
     now = time.monotonic()
     effective_ttl = (
         _SEARCH_CACHE_TTL_SECONDS
@@ -119,6 +133,8 @@ def _search_cache_put(
         else max(1.0, float(ttl_seconds))
     )
     with _search_cache_lock:
+        if not _gallery_cache_fill_guard.may_store(key, _search_cache_version):
+            return
         if len(_search_cache) >= _SEARCH_CACHE_MAX_ITEMS:
             stale_keys = [
                 cache_key
@@ -219,6 +235,7 @@ def _should_return_not_modified(
 def _build_json_cache_headers(
     cache_key: str, *, max_age_seconds: int = 15, gallery: bool = False
 ) -> dict[str, str]:
+    _sync_gallery_change_revision()
     version = (
         _current_gallery_cache_version() if gallery else _current_search_cache_version()
     )

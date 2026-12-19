@@ -190,7 +190,14 @@ export function createFullscreen(mount, options = {}) {
     return open;
   }
 
-  return { show, close, isOpen };
+  function updateMetadata(item, position) {
+    if (!open) return;
+    overlay.classList.toggle('is-selected', !!position.selected);
+    counterEl.textContent = `${position.index + 1} / ${position.total}${position.selected ? ' ✓' : ''}`;
+    nameEl.textContent = item.identity?.fileName || item.key;
+  }
+
+  return { show, close, isOpen, updateMetadata };
 }
 
 /**

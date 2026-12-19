@@ -117,6 +117,7 @@ def _run_envelope_backfill_job(
     from database import SessionLocal
     from services.civitai_envelope_service import EnvelopeService
     from services.civitai_envelope_wiring import build_live_fetch_fn
+    from services.image_changes import publish_sidecar_change
 
     summary = {
         "processed": 0,
@@ -219,6 +220,7 @@ def _run_envelope_backfill_job(
                 )
                 summary["endpoints_upserted"] += 1
 
+            publish_sidecar_change(SessionLocal, int(image.id))
             summary["sections_created"] += 1
             # TaskContext.mark_item requires a status; omitting it raised
             # TypeError here, which the handler below miscounted as a failure.

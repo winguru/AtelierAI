@@ -39,7 +39,7 @@
 | ☐ | QRY-4 | Infinite scroll (shared `InfiniteScroll`) | both | manual |
 | ☐ | QRY-5 | Auto-load-if-all-hidden (token-guarded) when client hides empty the grid | search-lab | test |
 | ☐ | QRY-6 | Fullscreen page-boundary navigation auto-loads next page | both | manual |
-| ☐ | QRY-7 | Auto-refresh on provider `stateSignature()` change; toggleable per page | decision | manual |
+| ☐ | QRY-7 | Auto-refresh on provider `stateSignature()` change; toggleable per page (local-library implemented; other providers pending) | decision | manual |
 | ☐ | QRY-8 | Robust fetch plumbing: timeouts, stale-load watchdog, pending-fresh-search queue | search-lab | manual |
 
 ### Filters — `FLT`

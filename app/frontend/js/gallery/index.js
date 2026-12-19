@@ -29,6 +29,15 @@ import { createAdvancedFilters } from './components/advanced-filters.js';
 export async function createGallery(config) {
   const { provider, page, mounts, pageSize = 120, debug = false } = config;
   const { prefix, scrollKey } = keysForPage(page);
+  const autoRefreshKey = `${prefix}autoRefresh`;
+  let autoRefreshEnabled = true;
+  try { autoRefreshEnabled = localStorage.getItem(autoRefreshKey) !== 'false'; } catch { /* unavailable */ }
+  let refreshTimer = null;
+  let refreshInFlight = false;
+  let backgroundRefreshToken = null;
+  let backgroundRefreshFailed = false;
+  let lastStateSignature = null;
+  let destroyed = false;
 
   // ── State ──
   const filter = await loadStateFromURL();
@@ -136,7 +145,7 @@ export async function createGallery(config) {
   // ── Events → UI ──
   engine.addEventListener('items:updated', (/** @type {CustomEvent} */ e) => {
     grid.replace(e.detail.items);
-    if (scrollHost !== mountGrid) scrollHost.scrollTop = 0;
+    if (backgroundRefreshToken !== filterApplyToken && scrollHost !== mountGrid) scrollHost.scrollTop = 0;
     renderSidebar();
   });
   engine.addEventListener('items:appended', (/** @type {CustomEvent} */ e) => {
@@ -146,6 +155,7 @@ export async function createGallery(config) {
     totalEl.textContent = formatTotal(e.detail.total);
   });
   engine.addEventListener('page:error', (/** @type {CustomEvent} */ e) => {
+    if (backgroundRefreshToken === filterApplyToken) backgroundRefreshFailed = true;
     console.error('[gallery] page error', e.detail.error);
     statusEl.textContent = 'Load error — see console';
   });
@@ -518,7 +528,20 @@ export async function createGallery(config) {
       onChange: () => onFilterChanged(),
     });
 
-    bar.append(search, advMount, tags, excl, sort, order, group, nsfw, clear);
+    const autoRefresh = document.createElement('label');
+    autoRefresh.className = 'gauto-refresh';
+    const autoRefreshToggle = document.createElement('input');
+    autoRefreshToggle.type = 'checkbox';
+    autoRefreshToggle.checked = autoRefreshEnabled;
+    autoRefreshToggle.addEventListener('change', () => {
+      autoRefreshEnabled = autoRefreshToggle.checked;
+      try { localStorage.setItem(autoRefreshKey, String(autoRefreshEnabled)); } catch { /* unavailable */ }
+      if (autoRefreshEnabled) void pollImageChanges();
+    });
+    autoRefresh.append(autoRefreshToggle, document.createTextNode('Auto refresh'));
+    bar.append(search, advMount, tags, excl, sort, order, group, nsfw);
+    if (provider.id === 'local-library') bar.append(autoRefresh);
+    bar.append(clear);
     return bar;
   }
 
@@ -563,7 +586,56 @@ export async function createGallery(config) {
     return typeof n === 'number' && n >= 0 ? `${n.toLocaleString()} items` : '';
   }
 
+  async function pollImageChanges() {
+    if (destroyed || !autoRefreshEnabled || document.hidden || refreshInFlight || engine.loading || !provider.stateSignature) return;
+    refreshInFlight = true;
+    try {
+      const signature = await provider.stateSignature();
+      if (destroyed || !autoRefreshEnabled || document.hidden || signature == null) return;
+      if (lastStateSignature == null) {
+        lastStateSignature = signature;
+        return;
+      }
+      if (signature === lastStateSignature) return;
+      const token = filterApplyToken;
+      const previousCount = engine.store.size;
+      const previousScroll = scrollHost.scrollTop;
+      backgroundRefreshToken = token;
+      backgroundRefreshFailed = false;
+      await engine.reset();
+      while (!destroyed && !backgroundRefreshFailed && token === filterApplyToken && engine.hasMore && engine.store.size < previousCount && !engine.loading) {
+        const before = engine.store.size;
+        await engine.loadNextPage();
+        if (engine.store.size <= before) break;
+      }
+      if (destroyed || backgroundRefreshFailed || token !== filterApplyToken) return;
+      renderAll();
+      scrollHost.scrollTop = previousScroll;
+      const activeItem = engine.store.get(selection.activeKey);
+      if (fullscreen.isOpen() && activeItem) {
+        fullscreenIndex = orderedItems().findIndex((item) => item.key === activeItem.key);
+        fullscreen.updateMetadata(activeItem, {
+          index: fullscreenIndex,
+          total: orderedItems().length,
+          selected: selection.has(activeItem.key),
+        });
+      }
+      if (advancedFilters) advancedFilters.refresh();
+      lastStateSignature = signature;
+    } finally {
+      backgroundRefreshToken = null;
+      refreshInFlight = false;
+    }
+  }
+
+  function onRefreshVisibilityChange() {
+    if (!document.hidden) void pollImageChanges();
+  }
+
   // ── Boot: restore scroll after first paint ──
+  if (provider.id === 'local-library' && provider.stateSignature) {
+    lastStateSignature = await provider.stateSignature();
+  }
   await onFilterChanged(false);
   const savedScroll = scrollRestoration.read(scrollKey);
   if (savedScroll && savedScroll > 0) {
@@ -571,6 +643,11 @@ export async function createGallery(config) {
     requestAnimationFrame(() => {
       scrollHost.scrollTop = savedScroll;
     });
+  }
+
+  if (provider.id === 'local-library' && provider.stateSignature) {
+    refreshTimer = window.setInterval(() => { void pollImageChanges(); }, 2500);
+    document.addEventListener('visibilitychange', onRefreshVisibilityChange);
   }
 
   return {
@@ -582,5 +659,11 @@ export async function createGallery(config) {
     fullscreen,
     refresh: () => onFilterChanged(false),
     advancedFilters,
+    destroy: () => {
+      destroyed = true;
+      engine.destroy();
+      if (refreshTimer != null) window.clearInterval(refreshTimer);
+      document.removeEventListener('visibilitychange', onRefreshVisibilityChange);
+    },
   };
 }

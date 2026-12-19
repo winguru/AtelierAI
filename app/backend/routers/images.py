@@ -171,6 +171,22 @@ def read_images_state(
     )
 
 
+@router.get("/images/changes", response_model=dict)
+def read_gallery_image_changes(
+    instance_id: Optional[str] = None,
+    after: Optional[int] = Query(default=None, ge=0),
+    limit: int = Query(default=500, ge=1, le=1000),
+    db: Session = Depends(get_db),
+):
+    """Return committed image changes after a previously observed revision."""
+    if db.get_bind().dialect.name != "sqlite":
+        raise HTTPException(status_code=501, detail="Image change tracking requires SQLite")
+    from services.image_changes import current_change_token, read_image_changes
+
+    current_change_token(db.get_bind())
+    return read_image_changes(db, instance_id=instance_id, after=after, limit=limit)
+
+
 @router.get("/images/keys", response_model=list[str])
 def read_image_keys(
     request: Request,

@@ -59,6 +59,7 @@
 
     async function boot(providerKind) {
       if (currentView) {
+        currentView.destroy?.();
         // Phase 1: full teardown by reloading state (single view at a time).
         document.getElementById('gallery-grid').replaceChildren();
       }

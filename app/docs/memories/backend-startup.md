@@ -2,6 +2,13 @@
 
 ## Design Decisions
 
+### Gallery change journal
+The active lifespan in `backend/main.py` runs the idempotent SQLite change
+tracking installer after the other startup migrations. It creates a bounded
+image-change journal and triggers; its per-process external-commit observer
+closes its SQLite connection during shutdown and at process exit. Do not initialize this tracking
+from health endpoints.
+
 ### Health probe lifecycle (2026-10)
 The active inline lifespan in `backend/main.py` owns the health monitor: register
 the separate legacy and router task managers, start the isolated DB observer,

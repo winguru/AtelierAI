@@ -38,6 +38,7 @@ export class QueryEngine extends EventTarget {
     this._loadedSignature = '';
     /** In-flight request signature. */
     this._inFlight = null;
+    this._requestSerial = 0;
     /** @type {AbortController|null} */
     this._abort = null;
     /** @type {{page: Promise|null, signature: string}} prefetch state */
@@ -68,6 +69,11 @@ export class QueryEngine extends EventTarget {
     return this._loadPageInternal({ replace: true });
   }
 
+  destroy() {
+    this._cancelInFlight();
+    this._prefetch = { page: null, signature: '' };
+  }
+
   /** Load the next page (returns immediately when exhausted). */
   async loadNextPage() {
     if (!this.hasMore) return;
@@ -80,7 +86,8 @@ export class QueryEngine extends EventTarget {
    */
   async _loadPageInternal({ replace }) {
     const signature = this._filter.signature();
-    this._inFlight = signature;
+    const requestId = ++this._requestSerial;
+    this._inFlight = requestId;
     this.loading = true;
     this._emit('page:loading', { loading: true });
 
@@ -101,7 +108,7 @@ export class QueryEngine extends EventTarget {
       const page = await pagePromise;
 
       // Stale-response guard: a newer filter reset superseded this load.
-      if (this._inFlight !== signature) return;
+      if (this._inFlight !== requestId) return;
       this._loadedSignature = signature;
 
       if (replace) this.store.replace(page.items);
@@ -117,12 +124,12 @@ export class QueryEngine extends EventTarget {
       });
       this._maybeSchedulePrefetch(signature);
     } catch (err) {
-      if (this._inFlight === signature) {
+      if (this._inFlight === requestId) {
         this.hasMore = false;
         this._emit('page:error', { error: err, phase: replace ? 'reset' : 'next' });
       }
     } finally {
-      if (this._inFlight === signature) {
+      if (this._inFlight === requestId) {
         this.loading = false;
         this._inFlight = null;
         this._emit('page:loading', { loading: false });

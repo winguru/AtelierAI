@@ -198,10 +198,10 @@ export function createLocalLibraryProvider(options = {}) {
     },
     stateSignature: async () => {
       try {
-        const resp = await doFetch('/api/images/state');
+        const resp = await doFetch('/api/images/state', { cache: 'no-store' });
         if (!resp.ok) return null;
         const s = await resp.json();
-        return `count:${s.count}:latest:${s.latest_id}`;
+        return `count:${s.count}:latest:${s.latest_id}:change:${s.change_instance ?? ''}:${s.change_revision ?? ''}`;
       } catch {
         return null;
       }

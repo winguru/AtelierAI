@@ -176,6 +176,7 @@ from services.civitai_search_media import (
     get_preserved_search_media,
     record_ingested_media,
 )
+from services.image_changes import CacheFillGuard, CacheRevisionObserver
 from services.db_migrations import (
     _backfill_civitai_base_model_ids as _backfill_civitai_base_model_ids,
 )
@@ -516,6 +517,12 @@ _search_cache_lock = threading.RLock()
 _search_cache_version = 0
 _gallery_cache_version = 0  # Only bumped on image-affecting changes
 _search_cache: dict[str, _SearchCacheEntry] = {}
+_gallery_change_observer = CacheRevisionObserver()
+_gallery_cache_fill_guard = CacheFillGuard()
+
+
+def _sync_gallery_change_revision() -> str | None:
+    return _gallery_change_observer.observe(engine, _invalidate_search_cache)
 
 
 def _normalize_cache_list(values: Optional[list[str]]) -> list[str]:
@@ -530,6 +537,7 @@ def _normalize_cache_list(values: Optional[list[str]]) -> list[str]:
 def _build_search_cache_key(kind: str, *, payload: dict[str, Any]) -> str:
     canonical_payload = {key: value for key, value in payload.items()}
     canonical_payload["kind"] = kind
+    canonical_payload["gallery_change_revision"] = _sync_gallery_change_revision()
     return json.dumps(
         canonical_payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True
     )
@@ -559,13 +567,16 @@ def _invalidate_search_cache(reason: str = "unspecified") -> None:
 
 
 def _search_cache_get(key: str) -> Optional[Any]:
+    _sync_gallery_change_revision()
     now = time.monotonic()
     with _search_cache_lock:
         entry = _search_cache.get(key)
         if entry is None:
+            _gallery_cache_fill_guard.record_miss(key, _search_cache_version)
             return None
         if entry.version != _search_cache_version or entry.expires_at_monotonic <= now:
             _search_cache.pop(key, None)
+            _gallery_cache_fill_guard.record_miss(key, _search_cache_version)
             return None
         return entry.value
 
@@ -573,6 +584,7 @@ def _search_cache_get(key: str) -> Optional[Any]:
 def _search_cache_put(
     key: str, value: Any, *, ttl_seconds: Optional[float] = None
 ) -> None:
+    _sync_gallery_change_revision()
     now = time.monotonic()
     effective_ttl = (
         _SEARCH_CACHE_TTL_SECONDS
@@ -580,6 +592,8 @@ def _search_cache_put(
         else max(1.0, float(ttl_seconds))
     )
     with _search_cache_lock:
+        if not _gallery_cache_fill_guard.may_store(key, _search_cache_version):
+            return
         if len(_search_cache) >= _SEARCH_CACHE_MAX_ITEMS:
             stale_keys = [
                 cache_key
@@ -947,6 +961,7 @@ def _current_gallery_cache_version() -> int:
 def _build_json_cache_headers(
     cache_key: str, *, max_age_seconds: int = 15, gallery: bool = False
 ) -> dict[str, str]:
+    _sync_gallery_change_revision()
     version = (
         _current_gallery_cache_version() if gallery else _current_search_cache_version()
     )
@@ -15438,6 +15453,8 @@ async def lifespan(app: FastAPI):
     # startup_timer so the startup report pinpoints slow migrations.
     # NOTE: keep names aligned with services/db_migrations.py exports;
     # the dev/startup_timing.py probe wraps these same module-level names.
+    from services.image_changes import close_change_tracking, install_image_change_tracking
+
     _startup_migrations: list[tuple[str, Callable[[], None]]] = [
         ("migrate.ensure_image_lifecycle_columns", _ensure_image_lifecycle_columns),
         ("migrate.ensure_collection_sync_columns", _ensure_collection_sync_columns),
@@ -15534,6 +15551,7 @@ async def lifespan(app: FastAPI):
             "migrate.rebuild_artist_preference_counters",
             rebuild_artist_preference_counters,
         ),
+        ("migrate.ensure_gallery_change_tracking", lambda: install_image_change_tracking(engine)),
     ]
     for _step_name, _step_fn in _startup_migrations:
         with startup_timer.measure(_step_name):
@@ -15770,6 +15788,7 @@ async def lifespan(app: FastAPI):
 
     yield
 
+    close_change_tracking()
     health_monitor.stop()
     event_loop_monitor.cancel()
     try:
@@ -19565,9 +19584,15 @@ def read_images_state(
         )
 
     latest_id = int(latest_row[0]) if latest_row else 0
+    from services.image_changes import current_change_token
+
+    change_token = current_change_token(db.get_bind())
+    change_instance, change_revision = change_token.rsplit(":", 1) if change_token else (None, None)
     return {
         "count": total_count,
         "latest_id": latest_id,
+        "change_instance": change_instance,
+        "change_revision": int(change_revision) if change_revision is not None else None,
         "warnings": _get_runtime_warnings(),
         "capabilities": _get_media_capabilities(),
     }

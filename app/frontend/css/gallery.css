@@ -398,6 +398,14 @@ body.mod-range .gtile-selection {
   flex: 0 1 180px;
 }
 
+.gauto-refresh {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+  font-size: 12px;
+}
+
 .gstatus {
   display: flex;
   gap: 14px;

@@ -470,20 +470,72 @@ def _backfill_blurhash(
 
     # Nothing stored anywhere: compute from the library file.
     path = Path(image_library_path) / str(image.file_path)
+    # Route by extension OR mimetype: the CivitAI pipeline stores some videos
+    # with .jpg extensions (its mime declaration is wrong too — the stored
+    # mimetype column is what tells the truth here).
+    mimetype = (getattr(image, "mimetype", "") or "").lower()
+    looks_like_video = (path.suffix.lower().lstrip(".") in _VIDEO_EXTENSIONS) or mimetype.startswith("video/")
+    if looks_like_video:
+        _backfill_video_poster_hash(
+            db, image, payload=payload, stats=stats, dry_run=dry_run
+        )
+        return
+
     if not path.exists():
         stats.errors += 1
         return
     try:
         computed = _compute_blurhash_4x4(path)
     except Exception as exc:  # noqa: BLE001 — per-row isolation
-        # Expected for videos: PIL raises UnidentifiedImageError on containers
-        # it cannot decode. Track separately so the run doesn't report ~3.8k
-        # false errors and exit non-zero.
-        if isinstance(exc, OSError):
-            stats.blurhash_videos_skipped += 1
-            return
+        # Unexpected for stills: a decode failure is a genuine error.
         stats.errors += 1
         print(f"  ERROR blurhash compute for image {image.id}: {exc}")
+        return
+    if not dry_run:
+        new_payload = dict(payload) if isinstance(payload, dict) else {}
+        new_payload["blurhash"] = {"4x4": computed}
+        db.execute(
+            ImageModel.__table__.update()
+            .where(ImageModel.id == image.id)
+            .values(
+                blurhash=computed,
+                json_metadata=new_payload,  # ORM JSON column takes a dict
+            )
+        )
+    stats.columns_updated += 1
+
+
+_VIDEO_EXTENSIONS = {"mp4", "webm", "mov", "mkv", "m4v", "avi"}
+
+
+def _backfill_video_poster_hash(
+    db: Session,
+    image: ImageModel,
+    *,
+    payload: dict,
+    stats: BackfillStats,
+    dry_run: bool,
+) -> None:
+    """Hash a video's poster frame from preserved CDN bytes, fail-open.
+
+    PIL cannot open video containers, so the poster comes from ffmpeg over
+    the preserved search-media cache (the same mechanism the Search Lab uses
+    for its video_poster_hash column). Rows without preserved bytes keep
+    NULL and the frontend falls back to CivitAI's real hash when it has one.
+    """
+    civitai_id = getattr(image, "civitai_image_id", None)
+    if not civitai_id:
+        stats.blurhash_videos_skipped += 1
+        return
+    try:
+        from services.video_poster_hash import compute_video_poster_blurhash
+
+        computed = compute_video_poster_blurhash(civitai_id)
+    except Exception as exc:  # noqa: BLE001 — per-row isolation
+        computed = None
+        print(f"  ERROR poster hash for image {image.id}: {exc}")
+    if not computed:
+        stats.blurhash_videos_skipped += 1
         return
     if not dry_run:
         new_payload = dict(payload) if isinstance(payload, dict) else {}

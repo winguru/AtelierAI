@@ -15,8 +15,11 @@ import { progressiveLoad, TIERS } from '../core/resource-resolver.js';
  * thumb/original upgrade is held back this long so a fast original becomes
  * the first thing painted instead of a thumb that immediately upgrades.
  * Slow resources simply exceed the window and behave progressively.
+ * 150ms: hides ~all thumb flashes; paired with the 0.25s opacity fade the
+ * image is fully visible ~0.4s after open — the tuned trade-off between
+ * flash suppression and a snappy feel.
  */
-const FULLSCREEN_REVEAL_DELAY_MS = 100;
+const FULLSCREEN_REVEAL_DELAY_MS = 150;
 
 /**
  * @param {HTMLElement} [mount] host for the overlay (creates its own

@@ -49,11 +49,26 @@ def _valid_civitai_hosts() -> set[str]:
 
 
 def is_civitai_image_url(source_url: Optional[str]) -> bool:
-    """Return True when the URL points to a CivitAI image page."""
+    """Return True when the URL points to a CivitAI image page.
+
+    Accepts both the absolute form (``https://civitai.red/images/123``) and the
+    canonical *relative* form (``/images/123``) that ``normalize_civitai_url``
+    stores in the database.  CivitAI URLs were switched to relative storage on
+    2026-05-11 (so the base domain can change at runtime) but this predicate
+    kept requiring a scheme + host, which made every relative-URL row look
+    "not CivitAI" to the ~12 call sites that gate on it (source attribution,
+    scan enrichment, NSFW/filename backfills, re-download).  See
+    app/docs/memories/civitai-integration.md.
+    """
     if not source_url:
         return False
 
     parsed = urlparse(source_url.strip())
+
+    # Relative form: no scheme and no host — path only (``/images/123``).
+    if not parsed.scheme and not parsed.netloc:
+        return _CIVITAI_IMAGE_PATH_RE.match(parsed.path or "") is not None
+
     if parsed.scheme not in {"http", "https"}:
         return False
 

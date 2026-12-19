@@ -28,6 +28,17 @@ to legacy `civitai_data` and `civitai` fields. A partial envelope must not hide
 a valid legacy rating. Safety classes are derived from the CivitAI level; the
 user NSFW columns are overrides, not a destination for imported ratings.
 
+### Source facet requires `source_site` to be populated
+The gallery `source` facet and the "Source Site" info card read
+`images.source_site` directly (not inferred from `source_url`). Until
+2026-12-19 nearly every CivitAI row had it `NULL` because the canonical
+relative `source_url` form failed `is_civitai_image_url()`; the facet showed
+only ~436 of ~49.7k CivitAI images. Fixed at the write path
+(`ImageProcessor.create_database_record`) and backfilled by the
+`migrate.backfill_civitai_source_site` startup step. `source_site` is now a
+reliable filter key for CivitAI imports; rows with a non-CivitAI `source_url`
+or none at all legitimately stay `NULL` and do not appear under the facet.
+
 ### ImageData DTO does not include all DB columns
 `ImageData.from_db_record()` does NOT include `user_tags`, `user_nsfw_rating`, `user_nsfw_safety_class`, etc. These are injected separately in `_load_display_image_items()`. When adding new DB columns that need to appear in the image list API, both `from_db_record()` (for the DTO) and `_load_display_image_items()` (for the merge) may need updates.
 

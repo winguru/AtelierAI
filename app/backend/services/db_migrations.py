@@ -1273,6 +1273,47 @@ def _backfill_civitai_users() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Source-attribution backfill
+# ---------------------------------------------------------------------------
+
+
+def backfill_civitai_source_site() -> None:
+    """Tag CivitAI rows whose ``source_site`` was never set.
+
+    Root cause: CivitAI URLs have been stored in the canonical relative form
+    (``/images/<id>``, see ``utils.url_helpers.normalize_civitai_url``) since
+    2026-05-11, but ``is_civitai_image_url`` only accepted absolute URLs.  Every
+    write path that derives ``source_site`` from the URL therefore bailed out,
+    so freshly imported CivitAI rows landed with ``source_site = NULL`` — they
+    were invisible to the gallery "source" facet and to other migrations scoped
+    with ``WHERE source_site = 'civitai'``.
+
+    The write paths are fixed (``ImageProcessor.create_database_record`` and
+    ``is_civitai_image_url``), so this backfill is a one-time repair of existing
+    rows.  It is idempotent and cheap when there is nothing to do: the predicate
+    narrows to the exact proven pattern (relative ``/images/<id>`` URL with a
+    populated ``civitai_image_id``), which matched every NULL-site CivitAI row
+    and no non-CivitAI row in the production DB at the time of writing.
+
+    Deliberately does **not** touch rows that lack ``civitai_image_id``: a bare
+    relative path without an ID is not proof of a CivitAI origin.
+    """
+    with engine.begin() as connection:
+        result = connection.execute(
+            text(
+                "UPDATE images "
+                "SET source_site = 'civitai' "
+                "WHERE source_site IS NULL "
+                "AND civitai_image_id IS NOT NULL "
+                "AND source_url LIKE '/images/%'"
+            )
+        )
+        updated = result.rowcount or 0
+    if updated:
+        print(f"Backfilled source_site='civitai' for {updated} images")
+
+
+# ---------------------------------------------------------------------------
 # Seed / bootstrap helpers
 # ---------------------------------------------------------------------------
 

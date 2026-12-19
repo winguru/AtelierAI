@@ -1302,6 +1302,21 @@ class ImageProcessor:
             _payload["exif_data"] = _exif
         promoted = compute_promoted_columns(_payload, exif=_exif)
 
+        # Derive the source site from the URL when the caller does not supply
+        # one.  CivitAI imports funnel through here without a ``source_site``
+        # (the CivitAI-specific path in main.py only patches it *after* ingest,
+        # for existing dedupe matches), which left every freshly imported
+        # CivitAI row with ``source_site = NULL`` and unusable as a gallery
+        # "source" facet.  ``source_url`` is normalized to the canonical
+        # relative form (``/images/<id>``), so the predicate must accept it.
+        normalized_source_url = normalize_civitai_url(source_url)
+        if source_site is None and normalized_source_url:
+            # Lazy import: civitai_enrichment pulls in the CivitAI client stack.
+            from civitai_enrichment import is_civitai_image_url
+
+            if is_civitai_image_url(normalized_source_url):
+                source_site = "civitai"
+
         self.db_record = ImageModel(
             file_path=relative_filepath,
             file_name=display_name,
@@ -1314,7 +1329,7 @@ class ImageProcessor:
             date_created=datetime.fromtimestamp(stat.st_ctime),
             date_modified=datetime.fromtimestamp(stat.st_mtime),
             artist_id=artist_obj.id if artist_obj else None,
-            source_url=normalize_civitai_url(source_url),
+            source_url=normalized_source_url,
             source_site=source_site,
             license_id=license_id if license_id else None,
             exif_data=self.exif_data,
@@ -1449,6 +1464,10 @@ class ImageProcessor:
         depend on implementation details and future refactors stay localized.
         """
         self._write_json_sidecar(image_path, db_record, additional_data)
+        if db_record is not None and db_record.id is not None:
+            from services.image_changes import record_image_change
+
+            record_image_change(self.db, int(db_record.id))
 
     def _write_json_sidecar(
         self,

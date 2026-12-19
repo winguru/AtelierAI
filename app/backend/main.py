@@ -190,6 +190,9 @@ from services.db_migrations import (
     _backfill_user_tags_to_observations as _backfill_user_tags_to_observations,
 )
 from services.db_migrations import (
+    backfill_civitai_source_site as backfill_civitai_source_site,
+)
+from services.db_migrations import (
     _ensure_artist_preference_blocked_column as _ensure_artist_preference_blocked_column,
 )
 from services.db_migrations import (
@@ -15494,6 +15497,9 @@ async def lifespan(app: FastAPI):
         ("migrate.ensure_blurhash_column", _ensure_blurhash_column),
         ("migrate.ensure_metadata_created_column", _ensure_metadata_created_column),
         ("migrate.ensure_civitai_image_id_column", _ensure_civitai_image_id_column),
+        # Runs after ensure_civitai_image_id_column: the backfill keys on a
+        # populated civitai_image_id, which that step may itself populate.
+        ("migrate.backfill_civitai_source_site", backfill_civitai_source_site),
         ("migrate.ensure_civitai_post_id_column", _ensure_civitai_post_id_column),
         (
             "migrate.ensure_civitai_deleted_at_column",

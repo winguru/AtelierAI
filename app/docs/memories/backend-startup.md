@@ -78,6 +78,15 @@ the recompute step must aggregate per-artist counts once (single pass over lates
 ### civitai_search_image_links.search_id nullable rebuild
 `civitai_search_image_links.search_id` was `NOT NULL` without a default, causing HTTP 500s on `/artist-discard` when callers omitted `search_id`. Fixed by a table-rebuild migration (`_ensure_search_link_search_id_nullable()`): SQLite cannot `ALTER COLUMN`, so the migration recreates the table with `search_id NULL`, copies data, and re-creates indexes. Table rebuilds are the only way to relax a column constraint in SQLite.
 
+### CivitAI source-site backfill (added 2026-12-19)
+`backfill_civitai_source_site()` repairs `images.source_site` for CivitAI rows
+imported with the canonical relative `source_url` (`/images/<id>`), which
+`is_civitai_image_url()` used to reject. Registered right after
+`migrate.ensure_civitai_image_id_column` because it keys on that column. Single
+idempotent `UPDATE`; a no-op (sub-millisecond) once the rows are repaired.
+Root cause and the write-path fix: `civitai-integration.md` → "Relative CivitAI
+URLs broke source attribution".
+
 ### Artist-preference counter rebuild (dedupe + recompute)
 `rebuild_artist_preference_counters()` fixes inflated `civitai_artist_preferences` counters caused by legacy double-counting (multiple links per image/artist each incrementing counters). Strategy:
 1. Python-side dedupe of link rows (latest link wins).

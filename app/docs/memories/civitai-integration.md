@@ -1252,3 +1252,42 @@ cooldown that pauses PRIMARY downloads. The preview-variant fetch in
 `(preview variant — civitai.red/images/{id}, {mime}, ~{size})` log label.
 Incident: a preview fetch's 3× 503 tripped the flag mid-ingest and held
 CDN downloads for 300s while the primary import had already succeeded.
+
+### Relative CivitAI URLs broke source attribution (fixed 2026-12-19)
+
+`source_url` is stored in the canonical **relative** form (`/images/<id>`, see
+`utils/url_helpers.normalize_civitai_url`) since 2026-05-11 so the base domain
+can change without a data migration. But `is_civitai_image_url()`
+(`civitai_enrichment.py`) kept requiring an absolute `scheme://host`, so it
+returned **False for the project's own stored URL form**. Every path that
+derives `source_site` from the URL bailed out, and ~12 call sites silently
+skipped relative-URL rows (scan enrichment, filename/NSFW backfills,
+re-download, the dedupe-match attribution repair in `main.py`). Result:
+49,307 of 49,743 CivitAI rows had `source_site = NULL` — invisible to the
+gallery "source" facet and to older migrations scoped `WHERE source_site =
+'civitai'` (`civitai_image_id` / `civitai_post_id` backfills).
+
+**Fix (three layers, all required):**
+1. `is_civitai_image_url()` now accepts the relative form (no scheme + no
+    netloc → path-only match against `_CIVITAI_IMAGE_PATH_RE`). One change,
+    every gating call site becomes consistent.
+2. `ImageProcessor.create_database_record()` derives `source_site='civitai'`
+    from the normalized URL when the caller supplies none. This is the single
+    choke point for fresh records (CivitAI import + scan), so new imports are
+    tagged immediately.
+3. `backfill_civitai_source_site()` (`services/db_migrations.py`) repairs
+    legacy rows: `WHERE source_site IS NULL AND civitai_image_id IS NOT NULL
+    AND source_url LIKE '/images/%'`. Idempotent; runs after
+    `ensure_civitai_image_id_column` because it keys on that column.
+
+**Gotchas:**
+- Do NOT widen the backfill to rows lacking `civitai_image_id` — a bare
+  relative path without an ID is not proof of CivitAI origin (299 rows stay
+  NULL by design: 287 with a non-CivitAI `source_url`, 12 with none).
+- A migration touching ~49k image rows fires the gallery change-journal
+  trigger per row (see `image-api.md`). Harmless — it self-trims to 10k and
+  costs one gallery auto-refresh — but expect a large `change_revision` bump.
+- **The dev server auto-reloads on save** (`start.sh --reload`), so editing a
+  startup migration file applies it to the live DB the moment it is saved,
+  not when you choose to run it. Dry-run against a `sqlite3.backup()` copy
+  *before* registering the step in `main.py`.

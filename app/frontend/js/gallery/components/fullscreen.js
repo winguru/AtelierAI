@@ -8,16 +8,15 @@
  * @module gallery/components/fullscreen
  */
 
-import { progressiveLoad, TIERS } from '../core/resource-resolver.js';
+import { progressiveLoad, bestUrl, TIERS } from '../core/resource-resolver.js';
+import { loadImage } from '../core/media-loader.js';
 
 /**
- * Reveal grace window for the fullscreen image (ms). While open, the first
- * thumb/original upgrade is held back this long so a fast original becomes
- * the first thing painted instead of a thumb that immediately upgrades.
- * Slow resources simply exceed the window and behave progressively.
- * 150ms: hides ~all thumb flashes; paired with the 0.25s opacity fade the
- * image is fully visible ~0.4s after open — the tuned trade-off between
- * flash suppression and a snappy feel.
+ * Grace window for lower-tier reveals in fullscreen (ms). A thumb that
+ * immediately upgrades reads as a double-flash, so it is held this long;
+ * originals bypass the window entirely (see onUpgrade). With the neighbor
+ * prefetch the original is usually cache-served and paints in ~10-25ms,
+ * so this only ever gates genuinely slow resources.
  */
 const FULLSCREEN_REVEAL_DELAY_MS = 150;
 
@@ -68,6 +67,8 @@ export function createFullscreen(mount, options = {}) {
   let loader = null;
   /** Generation counter: navigation bumps it; stale upgrades dropped. */
   let generation = 0;
+  /** In-flight neighbor prefetch (AbortController); only the latest lives. */
+  let prefetchImage = null;
   /**
    * Reveal grace window state. `revealTimer` holds the hidden-period timer;
    * `pendingReveal` is the newest tier URL that arrived inside the window —
@@ -144,15 +145,20 @@ export function createFullscreen(mount, options = {}) {
         if (tier === TIERS.BLURHASH && url) {
           placeholder.style.backgroundImage = `url("${url}")`;
         } else if (tier >= TIERS.THUMB) {
-          // Reveal grace window: the grid tile under the cursor already
-          // shows this item's thumbnail, so revealing the fullscreen thumb
-          // only to swap it for the original a moment later reads as a
-          // double-flash — worst for local files, where the original lands
-          // a few ms behind the thumb. Hold the image hidden for a short
-          // window; whichever tier arrives last inside the window wins (the
-          // original normally beats the timer, so no thumb is ever shown).
-          // Slower resources (CDN) exceed the window and keep today's
-          // progressive thumb-then-original behavior.
+          // Flash suppression gates only the LOWER tiers: a thumb that
+          // immediately upgrades reads as a double-flash, so it waits out a
+          // short grace window (slower resources keep progressive behavior
+          // when the window elapses first). The ORIGINAL paints immediately
+          // — with the neighbor prefetch it is usually already in cache, so
+          // the reveal is instant rather than timer-bound.
+          if (tier >= TIERS.ORIGINAL) {
+            if (revealTimer) { clearTimeout(revealTimer); revealTimer = null; }
+            pendingReveal = null;
+            if (img.src !== url) img.src = url;
+            img.classList.add('loaded');
+            tierEl.textContent = tierName(tier);
+            return;
+          }
           // A later-but-worse tier never displaces an already-received
           // better one (e.g. cached original arriving before the thumb).
           if (pendingReveal && pendingReveal.tier > tier) {
@@ -237,6 +243,28 @@ export function createFullscreen(mount, options = {}) {
     return open;
   }
 
+  /**
+   * Warm the HTTP cache for an item's best display URL (triple-buffer style).
+   * Called for the neighbor in the travel direction right after a show(), so
+   * the next show() finds its original already in cache and its grace-window
+   * reveal paints instantly. Purely opportunistic: failures are ignored, the
+   * next show() simply loads normally. Bounded: only the most recent
+   * prefetch is kept alive.
+   */
+  function prefetch(item) {
+    if (!item || item.type === 'video') return;
+    prefetchImage?.abort?.();
+    const url = bestUrl(item, { stopAt: TIERS.ORIGINAL });
+    if (!url) return;
+    const controller = new AbortController();
+    prefetchImage = controller;
+    loadImage(url, { signal: controller.signal, retries: 0 })
+      .catch(() => {}) // prefetch is best-effort; show() re-loads on demand
+      .finally(() => {
+        if (prefetchImage === controller) prefetchImage = null;
+      });
+  }
+
   function updateMetadata(item, position) {
     if (!open) return;
     overlay.classList.toggle('is-selected', !!position.selected);
@@ -244,7 +272,7 @@ export function createFullscreen(mount, options = {}) {
     nameEl.textContent = item.identity?.fileName || item.key;
   }
 
-  return { show, close, isOpen, updateMetadata };
+  return { show, close, isOpen, updateMetadata, prefetch };
 }
 
 /**

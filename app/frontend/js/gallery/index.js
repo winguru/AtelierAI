@@ -109,6 +109,9 @@ export async function createGallery(config) {
       total: items.length,
       selected: selection.has(key),
     });
+    // Opening direction is unknown; warm the forward neighbor as the common
+    // case (the first arrow press is usually → / ArrowRight).
+    if (items[idx + 1]) fullscreen.prefetch(items[idx + 1]);
   }
 
   async function navigateFullscreen(delta, extend = false) {
@@ -139,6 +142,11 @@ export async function createGallery(config) {
         total: orderedItems().length,
         selected: selection.has(item.key),
       });
+      // Triple-buffer prefetch: warm the neighbor in the travel direction so
+      // the next step in the same direction is already in the HTTP cache.
+      // (Opening via tile click is covered by openFullscreenAt below.)
+      const neighbor = orderedItems()[next + delta];
+      if (neighbor) fullscreen.prefetch(neighbor);
     }
   }
 

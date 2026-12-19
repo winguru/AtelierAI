@@ -66,6 +66,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.datastructures import Headers
 from PIL import Image
 from sqlalchemy import event, func, or_, text
 from sqlalchemy.exc import IntegrityError, OperationalError
@@ -15881,9 +15882,109 @@ app.add_middleware(
 # Mount the static files directory
 # This will serve files from the 'frontend' directory under the '/frontend/' URL path
 app.mount("/frontend", StaticFiles(directory="frontend"), name="frontend")
+
+
+# Bounded filename -> mimetype memo for library serving. Entries are immutable
+# for the life of the process (a hash-named file's content never changes);
+# stale rows are simply absent, and the cap guards pathological scans.
+_library_mime_cache: dict[str, str] = {}
+_LIBRARY_MIME_CACHE_MAX = 8192
+
+
+def _library_mime_cache_get(file_name: str) -> Optional[str]:
+    """Return the cached mimetype, ``None`` when uncached or known-absent."""
+    value = _library_mime_cache.get(file_name)
+    return value or None
+
+
+def _library_mime_cache_put(file_name: str, value: str) -> None:
+    if file_name in _library_mime_cache:
+        _library_mime_cache[file_name] = value
+        return
+    if len(_library_mime_cache) >= _LIBRARY_MIME_CACHE_MAX:
+        oldest_key = next(iter(_library_mime_cache), None)
+        if oldest_key is not None:
+            _library_mime_cache.pop(oldest_key, None)
+    _library_mime_cache[file_name] = value
+
+
+class _LibraryStaticFiles(StaticFiles):
+    """Serve image-library files with a truthful Content-Type.
+
+    ``StaticFiles`` derives the type from the filename extension, but the
+    CivitAI pipeline stores some videos under ``.jpg`` names (its API
+    misdeclares the mime too); a video served as ``image/jpeg`` can confuse
+    stricter clients. Preference order: the stored mimetype (authoritative —
+    the importer sniffs the container via ``_detect_downloaded_media``) →
+    magic-byte sniff of the file itself → filename guess (Starlette's
+    behaviour). Fail-open: any lookup problem falls back to the base class.
+    """
+
+    def file_response(self, full_path, stat_result, scope, status_code=200):
+        try:
+            path = Path(full_path)
+            stored_mime = self._stored_mimetype(path)
+            if stored_mime:
+                media_type = stored_mime
+            else:
+                _category, sniffed = _detect_downloaded_media(path)
+                media_type = sniffed  # None -> fall through to filename guess
+            if media_type:
+                request_headers = Headers(scope=scope)
+                # No ``filename=``: that would add ``Content-Disposition:
+                # attachment`` and force downloads instead of inline rendering
+                # in <img>/<video> elements.
+                response = FileResponse(
+                    full_path,
+                    media_type=media_type,
+                    status_code=status_code,
+                    stat_result=stat_result,
+                )
+                if self.is_not_modified(response.headers, request_headers):
+                    # Mirror StaticFiles.NotModifiedResponse (a private class
+                    # in starlette.staticfiles) with an equivalent 304.
+                    not_modified = Response(status_code=304)
+                    for name in ("etag", "last-modified"):
+                        value = response.headers.get(name)
+                        if value:
+                            not_modified.headers[name] = value
+                    for name, value in response.headers.items():
+                        if name.lower() in ("cache-control", "expires", "vary"):
+                            not_modified.headers.append(name, value)
+                    return not_modified
+                return response
+        except Exception:  # noqa: BLE001 — serve anyway, just typed by name
+            pass
+        return super().file_response(full_path, stat_result, scope, status_code)
+
+    @staticmethod
+    def _stored_mimetype(path: Path) -> Optional[str]:
+        """Look up the images-table mimetype for a library file (by name)."""
+        file_name = path.name
+        cached = _library_mime_cache_get(file_name)
+        if cached is not None:
+            return cached
+        try:
+            from database import SessionLocal  # noqa: PLC0415
+
+            with SessionLocal() as db:
+                row = (
+                    db.query(ImageModel.mimetype)
+                    .filter(ImageModel.file_path == file_name)
+                    .one_or_none()
+                )
+            value = (row[0] if row else "") or ""
+        except Exception:  # noqa: BLE001 — DB unavailable: fall back to sniff
+            value = ""
+        _library_mime_cache_put(file_name, value)  # "" caches "not in DB"
+        return value or None
+
+
 # Expose processed images so the gallery can render thumbnails/full previews.
 app.mount(
-    "/image_library", StaticFiles(directory=IMAGE_LIBRARY_PATH), name="image_library"
+    "/image_library",
+    _LibraryStaticFiles(directory=IMAGE_LIBRARY_PATH),
+    name="image_library",
 )
 app.mount(
     "/image_resources",

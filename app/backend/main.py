@@ -8968,7 +8968,11 @@ def _ensure_civitai_metadata_for_existing_image(
                 image_pk=int(image.id),
             )
         except Exception as exc:  # noqa: BLE001 — fail-open
-            logger.debug(
+            # ``main`` defines no module-level ``logger``; resolve it inline
+            # like the other call sites in this file. A bare ``logger`` here
+            # raised NameError from inside the handler, which turned this
+            # fail-open block into a hard failure for every caller.
+            logging.getLogger(__name__).debug(
                 "envelope enrichment skipped for %s: %s", image.file_path, exc
             )
 

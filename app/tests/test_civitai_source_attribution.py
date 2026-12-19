@@ -374,3 +374,63 @@ def test_attribution_repair_repairs_a_legacy_null_site_row(db, tmp_path, monkeyp
     assert changed is True
     assert record.source_site == "civitai"
     assert record.civitai_image_id == 31337
+
+
+# ── fail-open contract of the metadata backfill ─────────────────────────────
+
+
+def test_envelope_enrichment_failure_does_not_escape_fail_open(
+    db, tmp_path, monkeypatch, caplog
+):
+    """A failing envelope enrichment must be logged and swallowed.
+
+    ``_ensure_civitai_metadata_for_existing_image`` wraps the envelope
+    upsert in ``except Exception`` ("fail-open by design"), but the handler
+    used a bare ``logger`` that is not defined in ``main`` — so the handler
+    itself raised NameError and every caller (dedupe-match backfill, NSFW
+    backfill job, re-download repair) crashed instead of continuing.
+    """
+    import logging
+
+    import main
+    from services import civitai_envelope_wiring
+
+    processor, staged = _processor(db, tmp_path, staged_name="envelope.png")
+    monkeypatch.setattr(main, "IMAGE_LIBRARY_PATH", str(staged.parent))
+    record = processor.create_database_record(
+        relative_filepath=staged.name,
+        source_url="/images/4242",
+        source_site="civitai",
+    )
+    # civitai_image_id gates the envelope block; json_metadata has no
+    # 'civitai' yet, so the function takes the full (non-fast) path.
+    record.civitai_image_id = 4242
+    record.json_metadata = {}
+    db.add(record)
+    db.flush()
+
+    monkeypatch.setattr(
+        main, "fetch_civitai_image_data", lambda *a, **k: {"nsfwLevel": 1}
+    )
+    monkeypatch.setattr(main, "_upsert_civitai_authority_terms", lambda *a, **k: None)
+    monkeypatch.setattr(
+        main, "_hydrate_observations_from_payload", lambda *a, **k: None
+    )
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("simulated envelope failure")
+
+    monkeypatch.setattr(civitai_envelope_wiring, "enrich_image_envelopes", _boom)
+
+    with caplog.at_level(logging.DEBUG, logger="main"):
+        # Must NOT raise — this is the regression.
+        result = main._ensure_civitai_metadata_for_existing_image(
+            db, record, "/images/4242"
+        )
+
+    assert result is True
+    assert any(
+        "envelope enrichment skipped" in rec.message
+        and "simulated envelope failure" in rec.message
+        for rec in caplog.records
+    ), [rec.message for rec in caplog.records]

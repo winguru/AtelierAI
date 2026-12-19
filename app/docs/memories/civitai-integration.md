@@ -584,6 +584,7 @@ via `atelierai.civitai.transport_log` (buffered daemon-thread writer; flush at
 - `app/backend/routers/civitai/` — CivitAI-related API endpoints
 
 ## Gotchas
+- **`main.py` has no module-level `logger`** — always call `logging.getLogger(__name__)` inline (the convention at ~15 sites). A bare `logger.debug(...)` inside an `except Exception` "fail-open" handler raised `NameError` *from the handler*, inverting the contract: `_ensure_civitai_metadata_for_existing_image` crashed all six callers (dedupe-match backfill, NSFW backfill job, re-download repair) whenever envelope enrichment failed. Ruff flags this as `F821` — never dismiss it as "just lint". Regression test: `tests/test_civitai_source_attribution.py::test_envelope_enrichment_failure_does_not_escape_fail_open`.
 - **Expired server token looks like a content filter**: CivitAI serves anonymous traffic an SFW-only view — `image.getInfinite?username=X` returns just the artist's PG images with NO cursor, indistinguishable from "artist has 21 images" unless you check `auth/status`. Symptom signature: small all-nsfwLevel-1 result set, `nextCursor: null`. Recovery: `POST /api/browser-bridge/refresh-session` pulls the live cookie from the sidecar browser (Playwright reads httpOnly cookies) into the API singleton + cache. REST v1 API needs a real API key — a session cookie gets 403, so it can't be used as a fallback probe.
 - Chrome CDP port must be available; if already in use, auth fails
 - CivitAI API rate limits apply — batch operations should include delays

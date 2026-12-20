@@ -813,36 +813,72 @@
     const imageIds = plan.ids;
 
     try {
-      const params = new URLSearchParams();
-      params.set('image_ids', imageIds.join(','));
-      if (plan.limit != null) params.set('limit', String(plan.limit));
-      if (state.sessionId) params.set('session_id', state.sessionId);
-      const url = `/api/sync-lab/fetch-metadata?${params.toString()}`;
-      const result = await new Promise((resolve, reject) => {
-        const es = new EventSource(url);
+      // Ship the ID list in URL-safe chunks. A 6,900-item plan is ~70KB as a
+      // query string; browsers truncate request lines well before that (the
+      // failure mode: the server silently receives only the first ~1,375
+      // IDs and reports success for a fraction of the run). ~800 IDs per
+      // request keeps each URL ~8KB. Results merge cleanly because the
+      // payload's results map is keyed by image ID.
+      const CHUNK_SIZE = 800;
+      const chunks = [];
+      for (let i = 0; i < imageIds.length; i += CHUNK_SIZE) {
+        chunks.push(imageIds.slice(i, i + CHUNK_SIZE));
+      }
 
-        es.onmessage = (event) => {
-          let data;
-          try { data = JSON.parse(event.data); } catch { return; }
+      const allResults = {};
+      let totalDone = 0;
+      const t0 = performance.now();
+      for (let c = 0; c < chunks.length; c++) {
+        const params = new URLSearchParams();
+        params.set('image_ids', chunks[c].join(','));
+        if (plan.limit != null) params.set('limit', String(plan.limit));
+        if (state.sessionId) params.set('session_id', state.sessionId);
+        const url = `/api/sync-lab/fetch-metadata?${params.toString()}`;
+        setStatus(5, 'info',
+          `Fetching metadata… batch ${c + 1}/${chunks.length} (${imageIds.length} total)`);
+        const chunkResult = await new Promise((resolve, reject) => {
+          const es = new EventSource(url);
 
-          if (data.type === 'progress') {
-            const errSuffix = data.error ? ' ⚠' : '';
-            setStatus(5, 'info',
-              `Fetching metadata… ${data.done}/${data.total} — #${data.image_id} (${fmtMs(data.timing_ms)})${errSuffix}`);
-          } else if (data.type === 'complete') {
+          es.onmessage = (event) => {
+            let data;
+            try { data = JSON.parse(event.data); } catch { return; }
+
+            if (data.type === 'progress') {
+              const done = totalDone + data.done;
+              const errSuffix = data.error ? ' ⚠' : '';
+              setStatus(5, 'info',
+                `Fetching metadata… ${done}/${imageIds.length} — #${data.image_id} (${fmtMs(data.timing_ms)})${errSuffix}`);
+            } else if (data.type === 'complete') {
+              es.close();
+              resolve(data);
+            } else if (data.type === 'error') {
+              es.close();
+              reject({ status_code: data.status_code, detail: data.detail });
+            }
+          };
+
+          es.onerror = () => {
             es.close();
-            resolve(data);
-          } else if (data.type === 'error') {
-            es.close();
-            reject({ status_code: data.status_code, detail: data.detail });
-          }
-        };
+            reject({ status_code: 0, detail: 'Connection lost during fetch' });
+          };
+        });
+        Object.assign(allResults, chunkResult.data?.results || {});
+        totalDone += chunks[c].length;
+      }
 
-        es.onerror = () => {
-          es.close();
-          reject({ status_code: 0, detail: 'Connection lost during fetch' });
-        };
-      });
+      const durationMs = Math.round(performance.now() - t0);
+      const ok = Object.values(allResults).filter(r => !r.error).length;
+      const failed = Object.values(allResults).filter(r => r.error).length;
+      const result = {
+        status: failed && !ok ? 'partial' : 'ok',
+        timing: { duration_ms: durationMs, per_image_avg_ms: Math.round(durationMs / Math.max(totalDone, 1)) },
+        data: {
+          total: totalDone,
+          successful: ok,
+          failed,
+          results: allResults,
+        },
+      };
 
       setTiming(5, result.timing?.duration_ms);
       const rawResults = result.data?.results || {};
@@ -850,9 +886,6 @@
       state.metadataResults = typeof rawResults === 'object' && !Array.isArray(rawResults)
         ? Object.values(rawResults)
         : rawResults;
-
-      const ok = state.metadataResults.filter(r => !r.error).length;
-      const failed = state.metadataResults.filter(r => r.error).length;
 
       if (!imageIds.length) {
         setStatus(5, 'info', 'No new items to fetch metadata for.');

@@ -36,6 +36,14 @@ def guess_suffix(mime_type: str | None) -> str:
     mime = (mime_type or "").lower()
     if "mp4" in mime:
         return ".mp4"
+    if "webm" in mime:
+        return ".webm"
+    if "quicktime" in mime:
+        return ".mov"
+    if "m4v" in mime:
+        return ".m4v"
+    if "matroska" in mime or "mkv" in mime:
+        return ".mkv"
     if "png" in mime:
         return ".png"
     if "webp" in mime:

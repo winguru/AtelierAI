@@ -27,7 +27,13 @@ from image_data import ImageData
 from utils.url_helpers import normalize_civitai_url
 
 # A set of supported media extensions for easy lookup.
-ALLOWED_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".jfif", ".mp4", ".webm"}
+# Video containers go beyond the two CivitAI CDN primaries (.mp4/.webm):
+# .mov (video/quicktime), .m4v and .mkv all appear on CivitAI posts and are
+# playable in browsers / decodable by ffmpeg, so ingest accepts them too.
+ALLOWED_EXTENSIONS = {
+    ".png", ".jpg", ".jpeg", ".webp", ".jfif",
+    ".mp4", ".webm", ".mov", ".m4v", ".mkv",
+}
 MIME_MAPPING = {
     ".png": "image/png",
     ".jpg": "image/jpeg",
@@ -36,6 +42,9 @@ MIME_MAPPING = {
     ".jfif": "image/jpeg",
     ".mp4": "video/mp4",
     ".webm": "video/webm",
+    ".mov": "video/quicktime",
+    ".m4v": "video/x-m4v",
+    ".mkv": "video/x-matroska",
 }
 
 UUID_RE = re.compile(
@@ -648,6 +657,11 @@ class ImageProcessor:
             "webp": "image/webp",
             "mp4": "video/mp4",
             "webm": "video/webm",
+            "quicktime": "video/quicktime",
+            "mov": "video/quicktime",
+            "m4v": "video/x-m4v",
+            "matroska": "video/x-matroska",
+            "mkv": "video/x-matroska",
         }
         normalized = alias_map.get(normalized, normalized)
 

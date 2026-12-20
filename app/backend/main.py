@@ -194,6 +194,9 @@ from services.db_migrations import (
     backfill_civitai_source_site as backfill_civitai_source_site,
 )
 from services.db_migrations import (
+    backfill_civitai_source_site_second_pass as backfill_civitai_source_site_second_pass,
+)
+from services.db_migrations import (
     _ensure_artist_preference_blocked_column as _ensure_artist_preference_blocked_column,
 )
 from services.db_migrations import (
@@ -15523,6 +15526,13 @@ async def lifespan(app: FastAPI):
         # Runs after ensure_civitai_image_id_column: the backfill keys on a
         # populated civitai_image_id, which that step may itself populate.
         ("migrate.backfill_civitai_source_site", backfill_civitai_source_site),
+        # Breaks the NULL-circle the first pass cannot reach: rows with
+        # neither civitai_image_id nor source_site get both derived from
+        # the relative source_url.
+        (
+            "migrate.backfill_civitai_source_site_second_pass",
+            backfill_civitai_source_site_second_pass,
+        ),
         ("migrate.ensure_civitai_post_id_column", _ensure_civitai_post_id_column),
         (
             "migrate.ensure_civitai_deleted_at_column",

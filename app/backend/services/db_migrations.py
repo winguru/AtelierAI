@@ -1313,6 +1313,44 @@ def backfill_civitai_source_site() -> None:
         print(f"Backfilled source_site='civitai' for {updated} images")
 
 
+def backfill_civitai_source_site_second_pass() -> None:
+    """Repair rows the first pass could not reach (circular NULL pair).
+
+    ``backfill_civitai_source_site`` requires a populated ``civitai_image_id``,
+    while the older ``_ensure_civitai_image_id_column`` backfill requires
+    ``source_site = 'civitai'`` — rows carrying neither were repaired by
+    neither. Both values derive from the same relative URL, so this pass
+    extracts the ID straight from ``source_url`` (numeric paths only) and then
+    sets ``source_site`` for every row it just identified.
+    """
+    with engine.begin() as connection:
+        result = connection.execute(
+            text(
+                "UPDATE images "
+                "SET civitai_image_id = CAST(SUBSTR(source_url, 9) AS INTEGER) "
+                "WHERE source_url LIKE '/images/%' "
+                "AND SUBSTR(source_url, 9) GLOB '[0-9]*' "
+                "AND civitai_image_id IS NULL"
+            )
+        )
+        identified = result.rowcount or 0
+        result = connection.execute(
+            text(
+                "UPDATE images "
+                "SET source_site = 'civitai' "
+                "WHERE source_site IS NULL "
+                "AND civitai_image_id IS NOT NULL "
+                "AND source_url LIKE '/images/%'"
+            )
+        )
+        tagged = result.rowcount or 0
+    if identified or tagged:
+        print(
+            "Second-pass source attribution: "
+            f"{identified} civitai_image_id, {tagged} source_site"
+        )
+
+
 # ---------------------------------------------------------------------------
 # Seed / bootstrap helpers
 # ---------------------------------------------------------------------------

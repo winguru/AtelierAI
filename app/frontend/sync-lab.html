@@ -167,6 +167,10 @@
       <div class="flow-indicator" id="flow-4-5">
         <span class="flow-arrow">↓</span>
         <span class="flow-label" id="flow-4-5-label">Analyze to proceed</span>
+        <label class="toggle-wrap auto-chain" for="auto-chain-567" title="Run download and ingest automatically after metadata fetch completes — steps 5→6→7 in one go without waiting between stages">
+          <input id="auto-chain-567" type="checkbox">
+          <span>Auto-run download + ingest after this</span>
+        </label>
       </div>
 
       <!-- ── Step 5: Fetch Metadata ── -->
@@ -207,7 +211,6 @@
         <span class="flow-arrow">↓</span>
         <span class="flow-label" id="flow-5-6-label">Fetch metadata to proceed</span>
       </div>
-
       <!-- ── Step 6: Download Images ── -->
       <section class="step-card" id="step-6" data-step="6">
         <div class="step-header">

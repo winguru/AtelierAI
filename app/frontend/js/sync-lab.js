@@ -800,6 +800,84 @@
   /* ────────────────────────────────────────
      Step 5: Fetch Metadata
      ──────────────────────────────────────── */
+  /**
+   * Run one stage endpoint in URL-safe chunks over SSE and merge results.
+   *
+   * A 6,900-item plan is ~70KB as a query string; browsers truncate request
+   * lines well before that (the silent failure: the server receives only the
+   * first ~1,375 IDs and honestly reports success for exactly those).
+   * Chunks of ~800 IDs keep each URL ~8KB. Merging is a plain object
+   * assignment because every payload's `results` map is keyed by image ID.
+   *
+   * @param {string} endpoint e.g. '/api/sync-lab/fetch-metadata'
+   * @param {number[]} imageIds full plan, in order
+   * @param {Object.<string,string>} extraParams appended to every chunk
+   * @param {(evt: Object, ctx: {chunkIndex: number, chunkCount: number, doneSoFar: number, total: number}) => 'complete'|void} onEvent
+   *        return 'complete' to resolve with the chunk payload
+   * @returns {Promise<Object>} merged payload ({status, timing, data:{results,…}})
+   */
+  async function runChunkedSse(endpoint, imageIds, extraParams, onEvent) {
+    const CHUNK_SIZE = 800;
+    const chunks = [];
+    for (let i = 0; i < imageIds.length; i += CHUNK_SIZE) {
+      chunks.push(imageIds.slice(i, i + CHUNK_SIZE));
+    }
+
+    const mergedResults = {};
+    const mergedErrors = [];
+    let doneSoFar = 0;
+    const t0 = performance.now();
+
+    for (let c = 0; c < chunks.length; c++) {
+      const params = new URLSearchParams(extraParams);
+      params.set('image_ids', chunks[c].join(','));
+      const url = `${endpoint}?${params.toString()}`;
+      const ctx = {
+        chunkIndex: c,
+        chunkCount: chunks.length,
+        doneSoFar,
+        total: imageIds.length,
+      };
+      const chunkPayload = await new Promise((resolve, reject) => {
+        const es = new EventSource(url);
+        es.onmessage = (event) => {
+          let data;
+          try { data = JSON.parse(event.data); } catch { return; }
+          if (onEvent(data, ctx) === 'complete') {
+            es.close();
+            resolve(data);
+          }
+        };
+        es.onerror = () => {
+          es.close();
+          reject({ status_code: 0, detail: 'Connection lost during request' });
+        };
+      });
+      Object.assign(mergedResults, chunkPayload.data?.results || {});
+      if (Array.isArray(chunkPayload.data?.errors)) {
+        mergedErrors.push(...chunkPayload.data.errors);
+      }
+      doneSoFar += chunks[c].length;
+    }
+
+    const elapsed = Math.round(performance.now() - t0);
+    const values = Object.values(mergedResults);
+    return {
+      status: values.some((r) => r.error) ? 'partial' : 'ok',
+      timing: {
+        duration_ms: elapsed,
+        per_image_avg_ms: Math.round(elapsed / Math.max(imageIds.length, 1)),
+      },
+      data: {
+        total: doneSoFar,
+        successful: values.filter((r) => !r.error).length,
+        failed: values.filter((r) => r.error).length,
+        results: mergedResults,
+        errors: mergedErrors,
+      },
+    };
+  }
+
   async function fetchMetadata() {
     if (!state.analysis) return;
 
@@ -813,85 +891,44 @@
     const imageIds = plan.ids;
 
     try {
-      // Ship the ID list in URL-safe chunks. A 6,900-item plan is ~70KB as a
-      // query string; browsers truncate request lines well before that (the
-      // failure mode: the server silently receives only the first ~1,375
-      // IDs and reports success for a fraction of the run). ~800 IDs per
-      // request keeps each URL ~8KB. Results merge cleanly because the
-      // payload's results map is keyed by image ID.
-      const CHUNK_SIZE = 800;
-      const chunks = [];
-      for (let i = 0; i < imageIds.length; i += CHUNK_SIZE) {
-        chunks.push(imageIds.slice(i, i + CHUNK_SIZE));
-      }
+      const allResults = await runChunkedSse('/api/sync-lab/fetch-metadata', imageIds, {
+        limit: plan.limit,
+        session_id: state.sessionId,
+      }, (data, ctx) => {
+        if (data.type === 'progress') {
+          const done = ctx.doneSoFar + data.done;
+          const errSuffix = data.error ? ' ⚠' : '';
+          const batch = ctx.chunkCount > 1 ? ` [batch ${ctx.chunkIndex + 1}/${ctx.chunkCount}]` : '';
+          setStatus(5, 'info',
+            `Fetching metadata… ${done}/${ctx.total} — #${data.image_id} (${fmtMs(data.timing_ms)})${errSuffix}${batch}`);
+        } else if (data.type === 'complete') {
+          return 'complete';
+        } else if (data.type === 'error') {
+          // Surface server-side errors on the existing catch path instead of
+          // resolving as if the chunk had completed successfully.
+          throw Object.assign(new Error(data.detail || 'request failed'), {
+            status_code: data.status_code,
+            detail: data.detail,
+          });
+        }
+        return undefined;
+      });
 
-      const allResults = {};
-      let totalDone = 0;
-      const t0 = performance.now();
-      for (let c = 0; c < chunks.length; c++) {
-        const params = new URLSearchParams();
-        params.set('image_ids', chunks[c].join(','));
-        if (plan.limit != null) params.set('limit', String(plan.limit));
-        if (state.sessionId) params.set('session_id', state.sessionId);
-        const url = `/api/sync-lab/fetch-metadata?${params.toString()}`;
-        setStatus(5, 'info',
-          `Fetching metadata… batch ${c + 1}/${chunks.length} (${imageIds.length} total)`);
-        const chunkResult = await new Promise((resolve, reject) => {
-          const es = new EventSource(url);
-
-          es.onmessage = (event) => {
-            let data;
-            try { data = JSON.parse(event.data); } catch { return; }
-
-            if (data.type === 'progress') {
-              const done = totalDone + data.done;
-              const errSuffix = data.error ? ' ⚠' : '';
-              setStatus(5, 'info',
-                `Fetching metadata… ${done}/${imageIds.length} — #${data.image_id} (${fmtMs(data.timing_ms)})${errSuffix}`);
-            } else if (data.type === 'complete') {
-              es.close();
-              resolve(data);
-            } else if (data.type === 'error') {
-              es.close();
-              reject({ status_code: data.status_code, detail: data.detail });
-            }
-          };
-
-          es.onerror = () => {
-            es.close();
-            reject({ status_code: 0, detail: 'Connection lost during fetch' });
-          };
-        });
-        Object.assign(allResults, chunkResult.data?.results || {});
-        totalDone += chunks[c].length;
-      }
-
-      const durationMs = Math.round(performance.now() - t0);
-      const ok = Object.values(allResults).filter(r => !r.error).length;
-      const failed = Object.values(allResults).filter(r => r.error).length;
-      const result = {
-        status: failed && !ok ? 'partial' : 'ok',
-        timing: { duration_ms: durationMs, per_image_avg_ms: Math.round(durationMs / Math.max(totalDone, 1)) },
-        data: {
-          total: totalDone,
-          successful: ok,
-          failed,
-          results: allResults,
-        },
-      };
-
-      setTiming(5, result.timing?.duration_ms);
-      const rawResults = result.data?.results || {};
+      setTiming(5, allResults.timing?.duration_ms);
+      const rawResults = allResults.data?.results || {};
       // Backend returns a dict keyed by image ID — convert to array
       state.metadataResults = typeof rawResults === 'object' && !Array.isArray(rawResults)
         ? Object.values(rawResults)
         : rawResults;
 
+      const ok = state.metadataResults.filter(r => !r.error).length;
+      const failed = state.metadataResults.filter(r => r.error).length;
+
       if (!imageIds.length) {
         setStatus(5, 'info', 'No new items to fetch metadata for.');
       } else {
         setStatus(5, 'success',
-          `Metadata fetched: ${ok} OK, ${failed} failed in ${fmtMs(result.timing?.duration_ms)}`
+          `Metadata fetched: ${ok} OK, ${failed} failed in ${fmtMs(allResults.timing?.duration_ms)}`
         );
       }
 
@@ -906,6 +943,19 @@
       setFlowState('flow-5-6', true, flowLabel);
       enableStep(6);
       enableBtn('btn-download');
+
+      // Auto-chain: when enabled, roll straight into the next stage so the
+      // long steps run unattended. The 6→7 leg follows the existing
+      // auto-ingest toggle (pipeline mode runs ingest inside the download
+      // stream); when that toggle is off, chain into a separate ingest run
+      // after download completes. Errors stop the chain at the failing step.
+      if (ok > 0 && el('auto-chain-567')?.checked) {
+        const viaPipeline = !!el('step6-auto-ingest')?.checked;
+        setStatus(5, 'info', viaPipeline
+          ? 'Auto-chain: proceeding to download + ingest…'
+          : 'Auto-chain: proceeding to download…');
+        await downloadImages();
+      }
     } catch (err) {
       setStepState(5, 'error');
       if (err.status_code === 503) {
@@ -1131,50 +1181,40 @@
     }
 
     try {
-      const params = new URLSearchParams();
-      params.set('image_ids', imageIds.join(','));
-      if (plan.limit != null) params.set('limit', String(plan.limit));
-      if (state.sessionId) params.set('session_id', state.sessionId);
+      const extra = {};
+      if (plan.limit != null) extra.limit = String(plan.limit);
+      if (state.sessionId) extra.session_id = state.sessionId;
       if (autoIngest) {
-        params.set('auto_ingest', 'true');
-        params.set('collection_id', String(state.selectedCollectionId));
+        extra.auto_ingest = 'true';
+        extra.collection_id = String(state.selectedCollectionId);
       }
-      const url = `/api/sync-lab/download?${params.toString()}`;
-      const result = await new Promise((resolve, reject) => {
-        const es = new EventSource(url);
-
-        es.onmessage = (event) => {
-          let data;
-          try { data = JSON.parse(event.data); } catch { return; }
-
-          if (data.type === 'progress') {
-            const errSuffix = data.error ? ' ⚠' : '';
-            const ingestSuffix = autoIngest
-              ? ` · Ingested: ${ingestedCount}${ingestFailCount ? ` (+${ingestFailCount} failed)` : ''}`
-              : '';
-            setStatus(6, 'info',
-              `Downloading… ${data.done}/${data.total} — #${data.image_id} (${fmtMs(data.timing_ms)})${errSuffix}${ingestSuffix}`);
-          } else if (data.type === 'ingested') {
-            ingestedCount += 1;
-            ingestedRows.push({ image_id: data.image_id, status: 'ingested' });
-            setStatus(7, 'info', `Ingesting (pipeline)… ${ingestedCount} done — #${data.image_id}`);
-          } else if (data.type === 'ingest_failed') {
-            ingestFailCount += 1;
-            ingestErrors.push({ image_id: data.image_id, error: data.error });
-            setStatus(7, 'warning', `Ingest failures: ${ingestFailCount} — #${data.image_id}: ${data.error}`);
-          } else if (data.type === 'complete') {
-            es.close();
-            resolve(data);
-          } else if (data.type === 'error') {
-            es.close();
-            reject({ status_code: data.status_code, detail: data.detail });
-          }
-        };
-
-        es.onerror = () => {
-          es.close();
-          reject({ status_code: 0, detail: 'Connection lost during download' });
-        };
+      const result = await runChunkedSse('/api/sync-lab/download', imageIds, extra, (data, ctx) => {
+        if (data.type === 'progress') {
+          const done = ctx.doneSoFar + data.done;
+          const errSuffix = data.error ? ' ⚠' : '';
+          const ingestSuffix = autoIngest
+            ? ` · Ingested: ${ingestedCount}${ingestFailCount ? ` (+${ingestFailCount} failed)` : ''}`
+            : '';
+          const batch = ctx.chunkCount > 1 ? ` [batch ${ctx.chunkIndex + 1}/${ctx.chunkCount}]` : '';
+          setStatus(6, 'info',
+            `Downloading… ${done}/${ctx.total} — #${data.image_id} (${fmtMs(data.timing_ms)})${errSuffix}${ingestSuffix}${batch}`);
+        } else if (data.type === 'ingested') {
+          ingestedCount += 1;
+          ingestedRows.push({ image_id: data.image_id, status: 'ingested' });
+          setStatus(7, 'info', `Ingesting (pipeline)… ${ingestedCount} done — #${data.image_id}`);
+        } else if (data.type === 'ingest_failed') {
+          ingestFailCount += 1;
+          ingestErrors.push({ image_id: data.image_id, error: data.error });
+          setStatus(7, 'warning', `Ingest failures: ${ingestFailCount} — #${data.image_id}: ${data.error}`);
+        } else if (data.type === 'complete') {
+          return 'complete';
+        } else if (data.type === 'error') {
+          throw Object.assign(new Error(data.detail || 'request failed'), {
+            status_code: data.status_code,
+            detail: data.detail,
+          });
+        }
+        return undefined;
       });
 
       setTiming(6, result.timing?.duration_ms);
@@ -1236,6 +1276,12 @@
       setFlowState('flow-6-7', true, ok > 0 ? `${ok} image(s) ready to ingest` : 'No new items to ingest.');
       enableStep(7);
       enableBtn('btn-ingest');
+
+      // Auto-chain 6→7 (non-pipeline mode): run ingest right after download.
+      if (ok > 0 && el('auto-chain-567')?.checked) {
+        setStatus(6, 'info', 'Auto-chain: proceeding to ingest…');
+        await ingestToLibrary();
+      }
     } catch (err) {
       setStepState(6, 'error');
       setStatus(6, 'error', err.detail || `Network error: ${err.message || err}`);
@@ -1297,36 +1343,26 @@
     el('step7-results').innerHTML = '';
 
     try {
-      const params = new URLSearchParams();
-      params.set('image_ids', okIds.join(','));
-      if (plan.limit != null) params.set('limit', String(plan.limit));
-      if (state.selectedCollectionId) params.set('collection_id', String(state.selectedCollectionId));
-      if (state.sessionId) params.set('session_id', state.sessionId);
-      const url = `/api/sync-lab/ingest?${params.toString()}`;
-      const result = await new Promise((resolve, reject) => {
-        const es = new EventSource(url);
-
-        es.onmessage = (event) => {
-          let data;
-          try { data = JSON.parse(event.data); } catch { return; }
-
-          if (data.type === 'progress') {
-            const errSuffix = data.error ? ' ⚠' : '';
-            setStatus(7, 'info',
-              `Ingesting… ${data.done}/${data.total} — #${data.image_id} (${fmtMs(data.timing_ms)})${errSuffix}`);
-          } else if (data.type === 'complete') {
-            es.close();
-            resolve(data);
-          } else if (data.type === 'error') {
-            es.close();
-            reject({ status_code: data.status_code, detail: data.detail });
-          }
-        };
-
-        es.onerror = () => {
-          es.close();
-          reject({ status_code: 0, detail: 'Connection lost during ingest' });
-        };
+      const extra = {};
+      if (plan.limit != null) extra.limit = String(plan.limit);
+      if (state.selectedCollectionId) extra.collection_id = String(state.selectedCollectionId);
+      if (state.sessionId) extra.session_id = state.sessionId;
+      const result = await runChunkedSse('/api/sync-lab/ingest', okIds, extra, (data, ctx) => {
+        if (data.type === 'progress') {
+          const done = ctx.doneSoFar + data.done;
+          const errSuffix = data.error ? ' ⚠' : '';
+          const batch = ctx.chunkCount > 1 ? ` [batch ${ctx.chunkIndex + 1}/${ctx.chunkCount}]` : '';
+          setStatus(7, 'info',
+            `Ingesting… ${done}/${ctx.total} — #${data.image_id} (${fmtMs(data.timing_ms)})${errSuffix}${batch}`);
+        } else if (data.type === 'complete') {
+          return 'complete';
+        } else if (data.type === 'error') {
+          throw Object.assign(new Error(data.detail || 'request failed'), {
+            status_code: data.status_code,
+            detail: data.detail,
+          });
+        }
+        return undefined;
       });
 
       setTiming(7, result.timing?.duration_ms);
@@ -1728,7 +1764,7 @@
         const fc = data.fqdn_counts ?? {};
         const fqdnParts = Object.entries(fc)
           .sort((a, b) => b[1] - a[1])
-          .slice(0, 3)
+          .slice(0,  3)
           .map(([fqdn, count]) => `${fqdn}:${count}`);
         const fqdnStr = fqdnParts.join(' ');
 

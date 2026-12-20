@@ -982,3 +982,16 @@ body {
 .resume-banner .btn-sm:hover {
     background: var(--panel-muted);
 }
+
+/* Auto-chain toggle inside the 4→5 flow indicator. Muted until hovered or
+   checked so it never competes with the stage buttons. */
+.flow-indicator .auto-chain {
+    margin-top: 0.35rem;
+    font-size: 0.72rem;
+    opacity: 0.75;
+}
+
+.flow-indicator .auto-chain:hover,
+.flow-indicator .auto-chain:has(input:checked) {
+    opacity: 1;
+}

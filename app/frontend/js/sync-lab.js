@@ -829,7 +829,15 @@
     const t0 = performance.now();
 
     for (let c = 0; c < chunks.length; c++) {
-      const params = new URLSearchParams(extraParams);
+      const params = new URLSearchParams();
+      // Skip null/undefined/empty values: URLSearchParams would serialize
+      // them as the literal string "null"/"undefined", which FastAPI's
+      // Optional[int]/Optional[str] query params reject with 422.
+      for (const [key, value] of Object.entries(extraParams || {})) {
+        if (value !== null && value !== undefined && value !== '') {
+          params.set(key, String(value));
+        }
+      }
       params.set('image_ids', chunks[c].join(','));
       const url = `${endpoint}?${params.toString()}`;
       const ctx = {
@@ -891,10 +899,10 @@
     const imageIds = plan.ids;
 
     try {
-      const allResults = await runChunkedSse('/api/sync-lab/fetch-metadata', imageIds, {
-        limit: plan.limit,
-        session_id: state.sessionId,
-      }, (data, ctx) => {
+      const extra = {};
+      if (plan.limit != null) extra.limit = String(plan.limit);
+      if (state.sessionId) extra.session_id = state.sessionId;
+      const allResults = await runChunkedSse('/api/sync-lab/fetch-metadata', imageIds, extra, (data, ctx) => {
         if (data.type === 'progress') {
           const done = ctx.doneSoFar + data.done;
           const errSuffix = data.error ? ' ⚠' : '';

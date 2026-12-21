@@ -321,7 +321,7 @@ from utils.url_helpers import build_civitai_url as _build_civitai_url
 from atelierai.civitai.civitai import CivitaiPrivateScraper
 from atelierai.civitai.civitai_api import CivitaiAPI
 from atelierai.civitai.civitai_image import CivitaiImage
-from atelierai.civitai.http_client import CivitaiRequestError
+from atelierai.civitai.http_client import CivitaiHttpClient, CivitaiRequestError
 from atelierai.civitai.response_archive import shard_parts
 from atelierai.task_manager import (
     BackgroundTaskManager,
@@ -3402,6 +3402,53 @@ def _archive_civitai_collection_items(items: list[dict[str, Any]]) -> None:
 
     Kept as a stub to preserve call sites without breaking imports during collection scraping.
     """
+
+
+def _classify_civitai_cdn_error(
+    exc: Exception,
+    *,
+    image_id: Optional[int] = None,
+) -> str:
+    """Build a UI error string that separates missing resources from soft-blocks.
+
+    CivitAI's CDN answers 503 in two unrelated situations (see
+    ``CivitaiHttpClient``'s CDN-flag notes): the Cloudflare edge soft-blocking
+    this client for a stretch of minutes (rapid, near-simultaneous 503s on
+    URLs that are otherwise fine), and individual media records whose bytes
+    are gone while the metadata API still serves them (a consistent 5xx on
+    every route for one asset, like CivitAI image 117763059 — metadata OK,
+    every CDN route 500/503, B2 404). These need opposite responses: the
+    first means pause-and-retry-later, the second means the item will never
+    download and can be skipped. Annotate the message with the live telemetry
+    so the sync-lab chips show which is which instead of a bare exception.
+    """
+    base = str(exc)
+    status = getattr(exc, "status_code", None)
+    try:
+        metrics = CivitaiHttpClient.get_request_metrics()
+    except Exception:  # noqa: BLE001 — annotation is cosmetic; show raw error
+        return base
+
+    flag_active = bool(metrics.get("cdn_flag_active"))
+    remaining = metrics.get("cdn_flag_remaining_seconds") or 0
+    streak = int(metrics.get("cdn_503_consecutive") or 0)
+
+    if status in (500, 502, 503, 504):
+        if flag_active:
+            return (
+                f"{base} [CDN soft-block active — Cloudflare flag cooldown, "
+                f"~{int(remaining)}s remaining; will retry]"
+            )
+        if streak >= 2:
+            return (
+                f"{base} [likely CDN soft-block — {streak} consecutive CDN 5xx; "
+                f"pause-and-retry recommended]"
+            )
+        return (
+            f"{base} [likely missing/corrupt upstream media — isolated 5xx; "
+            f"unlikely to succeed on retry]"
+        )
+    return base
 
 
 def _resolve_civitai_image_target(
@@ -8557,7 +8604,7 @@ def _import_single_civitai_image(
             "existing_file_hash": None,
             "existing_file_path": None,
             "existing_source_url": None,
-            "error": str(e),
+            "error": _classify_civitai_cdn_error(e, image_id=image_id),
         }
     except Exception as e:
         return {
